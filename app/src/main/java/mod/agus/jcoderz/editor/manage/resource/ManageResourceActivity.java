@@ -5,7 +5,10 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.graphics.Color;
 import android.view.LayoutInflater;
+import android.view.Menu;
+import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -27,6 +30,7 @@ import org.jetbrains.annotations.NotNull;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -51,6 +55,13 @@ import pro.sketchware.utility.SketchwareUtil;
 
 @SuppressLint("SetTextI18n")
 public class ManageResourceActivity extends BaseAppCompatActivity {
+
+    private static final int MENU_SELECT_ALL = 9001;
+    private static final int MENU_DELETE_SELECTED = 9002;
+
+    private final HashSet<String> selectedPaths = new HashSet<>();
+    private MenuItem selectAllMenuItem;
+    private MenuItem deleteSelectedMenuItem;
 
     private CustomAdapter adapter;
     private FilePickerDialogFragment dialog;
@@ -95,6 +106,12 @@ public class ManageResourceActivity extends BaseAppCompatActivity {
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
+                if (!selectedPaths.isEmpty()) {
+                    selectedPaths.clear();
+                    updateSelectionUI();
+                    if (adapter != null) adapter.notifyDataSetChanged();
+                    return;
+                }
                 try {
                     temp = temp.substring(0, temp.lastIndexOf("/"));
                     if (temp.contains("resource")) {
@@ -127,6 +144,8 @@ public class ManageResourceActivity extends BaseAppCompatActivity {
     }
 
     private void handleAdapter(String str) {
+        selectedPaths.clear();
+        updateSelectionUI();
         ArrayList<String> resourceFile = frc.getResourceFile(str);
         //noinspection Java8ListSort
         Collections.sort(resourceFile, String.CASE_INSENSITIVE_ORDER);
@@ -153,6 +172,22 @@ public class ManageResourceActivity extends BaseAppCompatActivity {
     private void initToolbar() {
         binding.topAppBar.setTitle(R.string.text_title_menu_resource);
         binding.topAppBar.setNavigationOnClickListener(v -> getOnBackPressedDispatcher().onBackPressed());
+        Menu topMenu = binding.topAppBar.getMenu();
+        selectAllMenuItem = topMenu.add(Menu.NONE, MENU_SELECT_ALL, Menu.NONE, "Select All");
+        selectAllMenuItem.setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+        deleteSelectedMenuItem = topMenu.add(Menu.NONE, MENU_DELETE_SELECTED, Menu.NONE, "Delete");
+        deleteSelectedMenuItem.setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+        deleteSelectedMenuItem.setVisible(false);
+        binding.topAppBar.setOnMenuItemClickListener(item -> {
+            if (item.getItemId() == MENU_SELECT_ALL) {
+                toggleSelectAll();
+                return true;
+            } else if (item.getItemId() == MENU_DELETE_SELECTED) {
+                showDeleteSelectedDialog();
+                return true;
+            }
+            return false;
+        });
         binding.showOptionsButton.setOnClickListener(view -> {
             if (isInMainDirectory()) {
                 createNewDialog(true);
@@ -170,6 +205,64 @@ public class ManageResourceActivity extends BaseAppCompatActivity {
             hideShowOptionsButton(true);
         });
 
+    }
+
+    private void toggleSelectAll() {
+        if (adapter == null || adapter.getItemCount() == 0) {
+            SketchwareUtil.toast("No files to select");
+            return;
+        }
+        if (selectedPaths.size() == adapter.getItemCount()) {
+            selectedPaths.clear();
+        } else {
+            selectedPaths.clear();
+            for (int i = 0; i < adapter.getItemCount(); i++) {
+                selectedPaths.add(adapter.getItem(i));
+            }
+        }
+        updateSelectionUI();
+        adapter.notifyDataSetChanged();
+    }
+
+    private void updateSelectionUI() {
+        int count = selectedPaths.size();
+        if (count > 0) {
+            binding.topAppBar.setTitle(count + " selected");
+            if (selectAllMenuItem != null && adapter != null) {
+                selectAllMenuItem.setTitle(count == adapter.getItemCount() ? "Clear" : "Select All");
+            }
+            if (deleteSelectedMenuItem != null) {
+                deleteSelectedMenuItem.setVisible(true);
+            }
+        } else {
+            binding.topAppBar.setTitle(R.string.text_title_menu_resource);
+            if (selectAllMenuItem != null) {
+                selectAllMenuItem.setTitle("Select All");
+            }
+            if (deleteSelectedMenuItem != null) {
+                deleteSelectedMenuItem.setVisible(false);
+            }
+        }
+    }
+
+    private void showDeleteSelectedDialog() {
+        if (selectedPaths.isEmpty()) return;
+        int count = selectedPaths.size();
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("Delete " + count + " items?")
+                .setMessage(Helper.getResString(R.string.common_action_cannot_be_undone))
+                .setPositiveButton(R.string.common_word_delete, (dialog, which) -> {
+                    for (String path : new ArrayList<>(selectedPaths)) {
+                        FileUtil.deleteFile(path);
+                    }
+                    selectedPaths.clear();
+                    handleAdapter(temp);
+                    handleFab();
+                    SketchwareUtil.toast(Helper.getResString(R.string.str_deleted));
+                })
+                .setNegativeButton(R.string.common_word_cancel, null)
+                .create()
+                .show();
     }
 
     private void hideShowOptionsButton(boolean isHide) {
@@ -451,7 +544,21 @@ public class ManageResourceActivity extends BaseAppCompatActivity {
                 }
                 return true;
             });
+            boolean isSelected = selectedPaths.contains(path);
+            binding.getRoot().setBackgroundColor(isSelected ? 0x33FFD54F : Color.TRANSPARENT);
+            binding.getRoot().setAlpha(isSelected ? 0.78f : 1.0f);
+
             binding.getRoot().setOnClickListener(view -> {
+                if (!selectedPaths.isEmpty()) {
+                    if (selectedPaths.contains(path)) {
+                        selectedPaths.remove(path);
+                    } else {
+                        selectedPaths.add(path);
+                    }
+                    updateSelectionUI();
+                    notifyItemChanged(position);
+                    return;
+                }
                 if (FileUtil.isDirectory(frc.listFileResource.get(position))) {
                     temp = frc.listFileResource.get(position);
                     handleAdapter(temp);
