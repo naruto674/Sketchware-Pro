@@ -394,6 +394,17 @@ public class Ix {
      * @return The AndroidManifest as {@link String}
      */
     public String a() {
+        String customManifestPath = FileUtil.getExternalStorageDir()
+                .concat("/.sketchware/data/")
+                .concat(c.sc_id)
+                .concat("/custom_AndroidManifest.xml");
+        if (FileUtil.isExistFile(customManifestPath)) {
+            String customManifest = FileUtil.readFile(customManifestPath);
+            if (customManifest != null && !customManifest.trim().isEmpty()) {
+                String resolvedPkg = packageName != null ? packageName : c.packageName;
+                return customManifest.replaceAll("\\$\\{applicationId\\}", resolvedPkg);
+            }
+        }
         int targetSdkVersion;
         try {
             targetSdkVersion = Integer.parseInt(settings.getValue(ProjectSettings.SETTING_TARGET_SDK_VERSION, String.valueOf(VAR_DEFAULT_TARGET_SDK_VERSION)));
