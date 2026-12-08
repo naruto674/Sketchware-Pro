@@ -28,6 +28,14 @@ public class BuildSettings extends ProjectSettings implements Serializable {
     }
 
     @Override
+    public String getValue(String key, String defaultValue) {
+        if (SETTING_DEXER.equals(key)) {
+            return super.getValue(key, SETTING_DEXER_D8);
+        }
+        return super.getValue(key, defaultValue);
+    }
+
+    @Override
     public String getPath() {
         return FileUtil.getExternalStorageDir() + "/.sketchware/data/" + sc_id + "/build_config";
     }
