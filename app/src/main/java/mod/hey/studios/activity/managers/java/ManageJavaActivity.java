@@ -6,7 +6,9 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.LayoutInflater;
+import android.graphics.Color;
 import android.view.Menu;
+import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -26,6 +28,7 @@ import org.jetbrains.annotations.NotNull;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
@@ -98,7 +101,13 @@ public class ManageJavaActivity extends BaseAppCompatActivity {
             }
             """;
 
+    private static final int MENU_SELECT_ALL = 9001;
+    private static final int MENU_DELETE_SELECTED = 9002;
+
     private final ArrayList<String> currentTree = new ArrayList<>();
+    private final HashSet<String> selectedPaths = new HashSet<>();
+    private MenuItem selectAllMenuItem;
+    private MenuItem deleteSelectedMenuItem;
     ManageFileBinding binding;
     private String current_path;
     private FilePathUtil fpu;
@@ -123,6 +132,12 @@ public class ManageJavaActivity extends BaseAppCompatActivity {
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
+                if (!selectedPaths.isEmpty()) {
+                    selectedPaths.clear();
+                    updateSelectionUI();
+                    if (filesAdapter != null) filesAdapter.notifyDataSetChanged();
+                    return;
+                }
                 if (Objects.equals(Uri.parse(current_path).getPath(), Uri.parse(fpu.getPathJava(sc_id)).getPath())) {
                     finish();
                 } else {
@@ -138,6 +153,22 @@ public class ManageJavaActivity extends BaseAppCompatActivity {
     private void setupUI() {
         binding.topAppBar.setNavigationOnClickListener(Helper.getBackPressedClickListener(this));
         binding.topAppBar.setTitle(R.string.text_title_menu_java);
+        Menu topMenu = binding.topAppBar.getMenu();
+        selectAllMenuItem = topMenu.add(Menu.NONE, MENU_SELECT_ALL, Menu.NONE, "Select All");
+        selectAllMenuItem.setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+        deleteSelectedMenuItem = topMenu.add(Menu.NONE, MENU_DELETE_SELECTED, Menu.NONE, "Delete");
+        deleteSelectedMenuItem.setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+        deleteSelectedMenuItem.setVisible(false);
+        binding.topAppBar.setOnMenuItemClickListener(item -> {
+            if (item.getItemId() == MENU_SELECT_ALL) {
+                toggleSelectAll();
+                return true;
+            } else if (item.getItemId() == MENU_DELETE_SELECTED) {
+                showDeleteSelectedDialog();
+                return true;
+            }
+            return false;
+        });
         binding.showOptionsButton.setOnClickListener(view -> hideShowOptionsButton(false));
         binding.closeButton.setOnClickListener(view -> hideShowOptionsButton(true));
         binding.createNewButton.setOnClickListener(v -> {
@@ -352,7 +383,88 @@ public class ManageJavaActivity extends BaseAppCompatActivity {
         }).setNegativeButton(R.string.common_word_cancel, null).create().show();
     }
 
+    private void toggleSelectAll() {
+        if (currentTree.isEmpty()) {
+            SketchwareUtil.toast("No files to select");
+            return;
+        }
+        if (selectedPaths.size() == currentTree.size()) {
+            selectedPaths.clear();
+        } else {
+            selectedPaths.clear();
+            selectedPaths.addAll(currentTree);
+        }
+        updateSelectionUI();
+        if (filesAdapter != null) {
+            filesAdapter.notifyDataSetChanged();
+        }
+    }
+
+    private void updateSelectionUI() {
+        int count = selectedPaths.size();
+        if (count > 0) {
+            binding.topAppBar.setTitle(count + " selected");
+            if (selectAllMenuItem != null) {
+                selectAllMenuItem.setTitle(count == currentTree.size() ? "Clear" : "Select All");
+            }
+            if (deleteSelectedMenuItem != null) {
+                deleteSelectedMenuItem.setVisible(true);
+            }
+        } else {
+            binding.topAppBar.setTitle(R.string.text_title_menu_java);
+            if (selectAllMenuItem != null) {
+                selectAllMenuItem.setTitle("Select All");
+            }
+            if (deleteSelectedMenuItem != null) {
+                deleteSelectedMenuItem.setVisible(false);
+            }
+        }
+    }
+
+    private void showDeleteSelectedDialog() {
+        if (selectedPaths.isEmpty()) return;
+        int count = selectedPaths.size();
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("Delete " + count + " items?")
+                .setMessage(Helper.getResString(R.string.common_action_cannot_be_undone))
+                .setPositiveButton(R.string.common_word_delete, (dialog, which) -> {
+                    boolean manifestChanged = false;
+                    for (String path : new ArrayList<>(selectedPaths)) {
+                        if (!FileUtil.isDirectory(path)) {
+                            String fullName = getFullNameFromPath(path);
+                            if (frc.getJavaManifestList().remove(fullName)) {
+                                manifestChanged = true;
+                            }
+                        }
+                        FileUtil.deleteFile(path);
+                    }
+                    if (manifestChanged) {
+                        FileUtil.writeFile(fpu.getManifestJava(sc_id), new Gson().toJson(frc.listJavaManifest));
+                    }
+                    selectedPaths.clear();
+                    refresh();
+                    SketchwareUtil.toast(Helper.getResString(R.string.common_word_deleted_successfully));
+                })
+                .setNegativeButton(R.string.common_word_cancel, null)
+                .create()
+                .show();
+    }
+
+    private String getFullNameFromPath(String path) {
+        String readFile = FileUtil.readFile(path);
+        String nameWoExt = FileUtil.getFileNameNoExtension(path);
+        if (readFile != null && readFile.contains("package ")) {
+            Matcher m = Pattern.compile(PACKAGE_DECL_REGEX).matcher(readFile);
+            if (m.find()) {
+                return m.group(1) + "." + nameWoExt;
+            }
+        }
+        return nameWoExt;
+    }
+
     private void refresh() {
+        selectedPaths.clear();
+        updateSelectionUI();
         if (!FileUtil.isExistFile(fpu.getPathJava(sc_id))) {
             FileUtil.makeDir(fpu.getPathJava(sc_id));
         }
@@ -393,7 +505,22 @@ public class ManageJavaActivity extends BaseAppCompatActivity {
 
             holder.binding.title.setText(fileName);
 
+            String itemPath = getItem(position);
+            boolean isSelected = selectedPaths.contains(itemPath);
+            binding.getRoot().setBackgroundColor(isSelected ? 0x33FFD54F : Color.TRANSPARENT);
+            binding.getRoot().setAlpha(isSelected ? 0.78f : 1.0f);
+
             binding.getRoot().setOnClickListener(view -> {
+                if (!selectedPaths.isEmpty()) {
+                    if (selectedPaths.contains(itemPath)) {
+                        selectedPaths.remove(itemPath);
+                    } else {
+                        selectedPaths.add(itemPath);
+                    }
+                    updateSelectionUI();
+                    notifyItemChanged(position);
+                    return;
+                }
                 if (isFolder(position)) {
                     current_path = filesAdapter.getItem(position);
                     refresh();
