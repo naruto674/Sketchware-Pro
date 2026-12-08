@@ -103,6 +103,7 @@ import mod.agus.jcoderz.editor.manage.resource.ManageResourceActivity;
 import mod.bobur.FloatingProgressWindow;
 import mod.hey.studios.activity.managers.assets.ManageAssetsActivity;
 import mod.hey.studios.activity.managers.java.ManageJavaActivity;
+import mod.hey.studios.code.SrcCodeEditor;
 import mod.hey.studios.compiler.kotlin.KotlinCompilerBridge;
 import mod.hey.studios.project.custom_blocks.CustomBlocksDialog;
 import pro.sketchware.activities.settings.CodeShrinkingActivity;
@@ -592,6 +593,22 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
             toViewCodeEditor();
             return true;
         });
+        bottomMenu.add(Menu.NONE, 10, Menu.NONE, "Direct Manifest XML Editor").setOnMenuItemClickListener(item -> {
+            toDirectManifestEditor();
+            return true;
+        });
+        bottomMenu.add(Menu.NONE, 11, Menu.NONE, "Reset Custom Manifest").setVisible(false).setOnMenuItemClickListener(item -> {
+            String customPath = FileUtil.getExternalStorageDir()
+                    .concat("/.sketchware/data/")
+                    .concat(sc_id)
+                    .concat("/custom_AndroidManifest.xml");
+            if (FileUtil.isExistFile(customPath)) {
+                FileUtil.deleteFile(customPath);
+                updateBottomMenu();
+                SketchwareUtil.toast("Custom Manifest reset to auto-generate");
+            }
+            return true;
+        });
         bottomPopupMenu.setOnDismissListener(menu -> btnOptions.setChecked(false));
 
         xmlLayoutOrientation = binding.imgOrientation;
@@ -678,6 +695,14 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
                 var isDebugApkExists = isDebugApkExists();
                 bottomMenu.findItem(4).setVisible(isDebugApkExists);
                 bottomMenu.findItem(6).setVisible(isDebugApkExists);
+                String customPath = FileUtil.getExternalStorageDir()
+                        .concat("/.sketchware/data/")
+                        .concat(sc_id)
+                        .concat("/custom_AndroidManifest.xml");
+                MenuItem resetManifestItem = bottomMenu.findItem(11);
+                if (resetManifestItem != null) {
+                    resetManifestItem.setVisible(FileUtil.isExistFile(customPath));
+                }
             });
         }
     }
@@ -971,6 +996,50 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
     /**
      * Opens {@link ViewCodeEditorActivity}.
      */
+    void toDirectManifestEditor() {
+        String customPath = FileUtil.getExternalStorageDir()
+                .concat("/.sketchware/data/")
+                .concat(sc_id)
+                .concat("/custom_AndroidManifest.xml");
+        if (!FileUtil.isExistFile(customPath)) {
+            String builtManifest = q != null
+                    ? q.projectMyscPath + "/app/src/main/AndroidManifest.xml"
+                    : "";
+            if (!builtManifest.isEmpty() && FileUtil.isExistFile(builtManifest)) {
+                FileUtil.writeFile(customPath, FileUtil.readFile(builtManifest));
+            } else {
+                String pkg = (q != null && q.packageName != null) ? q.packageName : "com.example.app";
+                String starter = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                        + "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"\n"
+                        + "    package=\"" + pkg + "\">\n\n"
+                        + "    <application\n"
+                        + "        android:allowBackup=\"true\"\n"
+                        + "        android:icon=\"@mipmap/ic_launcher\"\n"
+                        + "        android:label=\"@string/app_name\"\n"
+                        + "        android:theme=\"@style/AppTheme\">\n\n"
+                        + "        <activity\n"
+                        + "            android:name=\".MainActivity\"\n"
+                        + "            android:exported=\"true\">\n"
+                        + "            <intent-filter>\n"
+                        + "                <action android:name=\"android.intent.action.MAIN\" />\n"
+                        + "                <category android:name=\"android.intent.category.LAUNCHER\" />\n"
+                        + "            </intent-filter>\n"
+                        + "        </activity>\n\n"
+                        + "    </application>\n"
+                        + "</manifest>\n";
+                FileUtil.writeFile(customPath, starter);
+            }
+            updateBottomMenu();
+        }
+        Intent intent = new Intent();
+        intent.setClass(getApplicationContext(), SrcCodeEditor.class);
+        intent.putExtra("title", "custom_AndroidManifest.xml");
+        intent.putExtra("content", customPath);
+        intent.putExtra("xml", "");
+        intent.putExtra("sc_id", sc_id);
+        startActivity(intent);
+    }
+
     void toViewCodeEditor() {
         if (projectFile == null) return;
         k();
