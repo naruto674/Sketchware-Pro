@@ -1,4 +1,3 @@
-
 package dev.aldi.sayuti.editor.manage;
 
 import static dev.aldi.sayuti.editor.manage.LocalLibrariesUtil.createLibraryMap;
@@ -302,8 +301,6 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
         binding.librariesList.setClipToPadding(false);
         binding.librariesList.setPadding(dp(12), dp(6), dp(12), dp(88));
         binding.searchBar.setBackgroundTintList(ColorStateList.valueOf(Color.WHITE));
-        binding.searchBar.setStrokeColor(Color.parseColor("#E2E8F0"));
-        binding.searchBar.setStrokeWidth(dp(1));
         binding.downloadLibraryButton.setBackgroundTintList(ColorStateList.valueOf(Color.parseColor("#0F172A")));
         binding.downloadLibraryButton.setTextColor(Color.WHITE);
         binding.downloadLibraryButton.setIconTint(ColorStateList.valueOf(Color.WHITE));
