@@ -7,13 +7,23 @@ import static dev.aldi.sayuti.editor.manage.LocalLibrariesUtil.getLocalLibFile;
 import static dev.aldi.sayuti.editor.manage.LocalLibrariesUtil.getLocalLibraries;
 import static dev.aldi.sayuti.editor.manage.LocalLibrariesUtil.rewriteLocalLibFile;
 
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.text.Editable;
 import android.text.TextWatcher;
+import android.text.format.DateUtils;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.HorizontalScrollView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.NonNull;
@@ -28,10 +38,12 @@ import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.gson.Gson;
 
+import java.io.File;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Executors;
@@ -46,17 +58,36 @@ import pro.sketchware.databinding.ManageLocallibrariesBinding;
 import pro.sketchware.databinding.ViewItemLocalLibBinding;
 import pro.sketchware.databinding.ViewItemLocalLibSearchBinding;
 import pro.sketchware.utility.AnalyticsHelper;
+import pro.sketchware.utility.FileUtil;
 import pro.sketchware.utility.SketchwareUtil;
 
 public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
+    private static final String CAT_ALL = "All";
+    private static final String CAT_ENABLED = "Enabled";
+    private static final String CAT_UI = "UI & Glass";
+    private static final String CAT_ANDROIDX = "AndroidX";
+    private static final String CAT_KOTLIN = "Kotlin";
+    private static final String CAT_NETWORK = "Network & Data";
+    private static final String CAT_OTHER = "Other";
+
+    private static final String[] CATEGORIES = {
+            CAT_ALL, CAT_ENABLED, CAT_UI, CAT_ANDROIDX, CAT_KOTLIN, CAT_NETWORK, CAT_OTHER
+    };
+
     private final LibraryAdapter adapter = new LibraryAdapter();
     private final SearchAdapter searchAdapter = new SearchAdapter();
-    private ArrayList<HashMap<String, Object>> projectUsedLibs;
+    private final List<LocalLibrary> allLoadedLibraries = new ArrayList<>();
+    private final Map<String, Long> libraryTimestamps = new HashMap<>();
+    private final Map<String, String> librarySources = new HashMap<>();
+
+    private ArrayList<HashMap<String, Object>> projectUsedLibs = new ArrayList<>();
     private boolean notAssociatedWithProject;
     private boolean searchBarExpanded;
     private BuildSettings buildSettings;
     private ManageLocallibrariesBinding binding;
     private String scId;
+    private String selectedCategory = CAT_ALL;
+    private LinearLayout categoryChipRow;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -64,6 +95,9 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
         super.onCreate(savedInstanceState);
         binding = ManageLocallibrariesBinding.inflate(getLayoutInflater());
         setContentView(binding.getRoot());
+
+        applyModernLightTheme();
+        setupCategoryBar();
 
         {
             View view1 = binding.searchBar;
@@ -178,8 +212,8 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
                         h();
                         SketchwareUtil.toast(Helper.getResString(R.string.common_word_deleted_successfully));
                         adapter.isSelectionModeEnabled = false;
-                        adapter.notifyDataSetChanged();
                         collapseContextualToolbar();
+                        runLoadLocalLibrariesTask();
                     });
                 });
 
@@ -213,7 +247,7 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
             @Override
             public void afterTextChanged(Editable s) {
                 String value = s.toString().trim();
-                searchAdapter.filter(getAdapterLocalLibraries(), value);
+                searchAdapter.filter(allLoadedLibraries, value);
                 if (value.length() > 2) {
                     AnalyticsHelper.logFeatureSearch(ManageLocalLibraryActivity.this, value, "local_libraries");
                 }
@@ -240,9 +274,110 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
         });
     }
 
+    private void applyModernLightTheme() {
+        binding.getRoot().setBackgroundColor(Color.parseColor("#F5F7FB"));
+        binding.appBarLayout.setBackgroundColor(Color.parseColor("#F5F7FB"));
+        binding.librariesList.setBackgroundColor(Color.parseColor("#F5F7FB"));
+        binding.librariesList.setClipToPadding(false);
+        binding.searchBar.setBackgroundTintList(ColorStateList.valueOf(Color.WHITE));
+        binding.downloadLibraryButton.setBackgroundTintList(ColorStateList.valueOf(Color.parseColor("#2563EB")));
+        binding.downloadLibraryButton.setTextColor(Color.WHITE);
+        binding.downloadLibraryButton.setIconTint(ColorStateList.valueOf(Color.WHITE));
+    }
+
+    private void setupCategoryBar() {
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        hsv.setClipToPadding(false);
+        hsv.setPadding(dp(16), dp(4), dp(16), dp(10));
+
+        categoryChipRow = new LinearLayout(this);
+        categoryChipRow.setOrientation(LinearLayout.HORIZONTAL);
+        categoryChipRow.setGravity(Gravity.CENTER_VERTICAL);
+        hsv.addView(categoryChipRow);
+
+        binding.appBarLayout.addView(hsv, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+        renderCategoryChips();
+    }
+
+    private void renderCategoryChips() {
+        if (categoryChipRow == null) return;
+        categoryChipRow.removeAllViews();
+
+        for (String cat : CATEGORIES) {
+            int count = countForCategory(cat);
+            if (!CAT_ALL.equals(cat) && !CAT_ENABLED.equals(cat) && count == 0 && !allLoadedLibraries.isEmpty()) {
+                continue;
+            }
+            boolean active = cat.equals(selectedCategory);
+
+            TextView chip = new TextView(this);
+            String label = allLoadedLibraries.isEmpty() ? cat : (cat + " · " + count);
+            chip.setText(label);
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            chip.setTypeface(Typeface.DEFAULT, active ? Typeface.BOLD : Typeface.NORMAL);
+            chip.setTextColor(active ? Color.WHITE : Color.parseColor("#334155"));
+            chip.setPadding(dp(14), dp(7), dp(14), dp(7));
+
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(999));
+            if (active) {
+                bg.setColor(Color.parseColor("#2563EB"));
+            } else {
+                bg.setColor(Color.WHITE);
+                bg.setStroke(dp(1), Color.parseColor("#CBD5E1"));
+            }
+            chip.setBackground(bg);
+
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            lp.setMarginEnd(dp(8));
+            chip.setLayoutParams(lp);
+            chip.setOnClickListener(v -> {
+                selectedCategory = cat;
+                renderCategoryChips();
+                applyCategoryFilter();
+            });
+            categoryChipRow.addView(chip);
+        }
+    }
+
+    private int countForCategory(String cat) {
+        if (CAT_ALL.equals(cat)) return allLoadedLibraries.size();
+        int c = 0;
+        for (LocalLibrary lib : allLoadedLibraries) {
+            if (CAT_ENABLED.equals(cat)) {
+                if (isUsedLibrary(lib.getName())) c++;
+            } else if (cat.equals(detectCategory(lib.getName()))) {
+                c++;
+            }
+        }
+        return c;
+    }
+
+    private void applyCategoryFilter() {
+        List<LocalLibrary> filtered = new ArrayList<>();
+        for (LocalLibrary lib : allLoadedLibraries) {
+            if (CAT_ALL.equals(selectedCategory)) {
+                filtered.add(lib);
+            } else if (CAT_ENABLED.equals(selectedCategory)) {
+                if (isUsedLibrary(lib.getName())) filtered.add(lib);
+            } else if (selectedCategory.equals(detectCategory(lib.getName()))) {
+                filtered.add(lib);
+            }
+        }
+        adapter.setLocalLibraries(filtered);
+        binding.noContentLayout.setVisibility(filtered.isEmpty() ? View.VISIBLE : View.GONE);
+    }
+
     private void runLoadLocalLibrariesTask() {
         k();
-        new Handler().postDelayed(() -> new LoadLocalLibrariesTask(this).execute(), 500L);
+        new Handler().postDelayed(() -> new LoadLocalLibrariesTask(this).execute(), 350L);
     }
 
     private List<LocalLibrary> getAdapterLocalLibraries() {
@@ -283,37 +418,113 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
         return count;
     }
 
-    // This method is running from the background thread.
-    // So, every UI operation must be called inside `runOnUiThread`.
     private void loadLibraries() {
         var localLibraries = getAllLocalLibraries();
         if (!notAssociatedWithProject) {
             projectUsedLibs = getLocalLibraries(scId);
+        } else {
+            projectUsedLibs = new ArrayList<>();
         }
 
-        //This code helps in sorting the list of local libraries to display enabled libraries first.
+        libraryTimestamps.clear();
+        librarySources.clear();
+        File libsRoot = new File(FileUtil.getExternalStorageDir(), ".sketchware/libs/local_libs");
+        for (LocalLibrary lib : localLibraries) {
+            String name = lib.getName();
+            File libDir = new File(libsRoot, name);
+            long latestMod = libDir.exists() ? libDir.lastModified() : 0L;
+            File[] inner = libDir.listFiles();
+            if (inner != null) {
+                for (File f : inner) {
+                    if (f.lastModified() > latestMod) latestMod = f.lastModified();
+                }
+            }
+            libraryTimestamps.put(name, latestMod);
+            librarySources.put(name, detectSourceOrigin(name));
+        }
+
+        // Latest downloaded ALWAYS appears at the top!
         localLibraries.sort((lib1, lib2) -> {
-            boolean isEnabled1 = isUsedLibrary(lib1.getName());
-            boolean isEnabled2 = isUsedLibrary(lib2.getName());
-            return Boolean.compare(isEnabled2, isEnabled1);
+            long t1 = libraryTimestamps.containsKey(lib1.getName()) ? libraryTimestamps.get(lib1.getName()) : 0L;
+            long t2 = libraryTimestamps.containsKey(lib2.getName()) ? libraryTimestamps.get(lib2.getName()) : 0L;
+            int cmp = Long.compare(t2, t1);
+            if (cmp != 0) return cmp;
+            return lib1.getName().compareToIgnoreCase(lib2.getName());
         });
 
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
-            adapter.setLocalLibraries(localLibraries);
-            binding.noContentLayout.setVisibility(localLibraries.isEmpty() ? View.VISIBLE : View.GONE);
+            allLoadedLibraries.clear();
+            allLoadedLibraries.addAll(localLibraries);
+            renderCategoryChips();
+            applyCategoryFilter();
         });
     }
 
+    private String detectCategory(String name) {
+        String n = name.toLowerCase(Locale.US);
+        if (n.contains("liquidglass") || n.contains("material") || n.contains("lottie")
+                || n.contains("glide") || n.contains("coil") || n.contains("shimmer")
+                || n.contains("recyclerview") || n.contains("constraintlayout")
+                || n.contains("cardview") || n.contains("viewpager") || n.contains("swiperefresh")) {
+            return CAT_UI;
+        }
+        if (n.startsWith("androidx") || n.contains("appcompat") || n.contains("core-ktx")
+                || n.contains("lifecycle") || n.contains("fragment") || n.contains("activity")
+                || n.contains("vectordrawable") || n.contains("annotation")) {
+            return CAT_ANDROIDX;
+        }
+        if (n.contains("kotlin") || n.contains("coroutine") || n.contains("jetbrains")) {
+            return CAT_KOTLIN;
+        }
+        if (n.contains("retrofit") || n.contains("okhttp") || n.contains("okio")
+                || n.contains("gson") || n.contains("moshi") || n.contains("volley")
+                || n.contains("ktor") || n.contains("room") || n.contains("sqlite")) {
+            return CAT_NETWORK;
+        }
+        return CAT_OTHER;
+    }
+
+    private String detectSourceOrigin(String name) {
+        String n = name.toLowerCase(Locale.US);
+        if (n.contains("liquidglass") || n.startsWith("com.github.") || n.contains("jitpack")) {
+            return "GitHub / JitPack";
+        }
+        if (n.startsWith("androidx") || n.startsWith("com.google.android.material")) {
+            return "Google Maven";
+        }
+        if (n.contains("kotlin") || n.contains("jetbrains")) {
+            return "JetBrains / Maven";
+        }
+        return "Maven Central";
+    }
+
+    private String buildMetaLine(LocalLibrary library) {
+        String name = library.getName();
+        String cat = detectCategory(name);
+        String src = librarySources.containsKey(name) ? librarySources.get(name) : "Maven";
+        long ts = libraryTimestamps.containsKey(name) ? libraryTimestamps.get(name) : 0L;
+        String timeStr = ts > 0L
+                ? DateUtils.getRelativeTimeSpanString(ts, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString()
+                : "Saved";
+        return timeStr + " · " + cat + " · " + src + " · " + library.getSize();
+    }
+
     private boolean isUsedLibrary(String libraryName) {
-        if (!notAssociatedWithProject) {
+        if (!notAssociatedWithProject && projectUsedLibs != null) {
             for (Map<String, Object> libraryMap : projectUsedLibs) {
-                if (libraryName.equals(libraryMap.get("name").toString())) {
+                if (libraryName.equals(String.valueOf(libraryMap.get("name")))) {
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    private int dp(int value) {
+        return (int) TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics()
+        );
     }
 
     public interface OnLocalLibrarySelectedStateChangedListener {
@@ -331,18 +542,18 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
 
         @Override
         public void a() {
-            activity.get().h();
+            if (activity.get() != null) activity.get().h();
         }
 
         @Override
         public void a(String idk) {
-            activity.get().h();
+            if (activity.get() != null) activity.get().h();
         }
 
         @Override
         public void b() {
             try {
-                activity.get().loadLibraries();
+                if (activity.get() != null) activity.get().loadLibraries();
             } catch (Exception e) {
                 e.printStackTrace();
             }
@@ -362,50 +573,70 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
 
         @Override
         public void onBindViewHolder(ViewHolder holder, int position) {
-            var binding = holder.binding;
+            var itemBinding = holder.binding;
             var library = localLibraries.get(position);
+            boolean enabled = isUsedLibrary(library.getName());
 
-            binding.libraryName.setText(library.getName());
-            binding.librarySize.setText(library.getSize());
-            binding.libraryName.setSelected(true);
-            bindSelectedState(binding.card, library);
+            itemBinding.libraryName.setText(library.getName());
+            itemBinding.libraryName.setTextColor(Color.parseColor("#0F172A"));
+            itemBinding.librarySize.setText(buildMetaLine(library));
+            itemBinding.librarySize.setTextColor(Color.parseColor("#64748B"));
+            itemBinding.libraryName.setSelected(true);
 
-            binding.card.setOnClickListener(v -> {
+            styleModernLightCard(itemBinding.card, library.isSelected(), enabled);
+
+            itemBinding.card.setOnClickListener(v -> {
                 if (isSelectionModeEnabled) {
-                    toggleLocalLibrary(binding.card, library, onLocalLibrarySelectedStateChangedListener);
+                    toggleLocalLibrary(itemBinding.card, library, onLocalLibrarySelectedStateChangedListener);
                 } else if (!notAssociatedWithProject) {
-                    binding.materialSwitch.performClick();
+                    itemBinding.materialSwitch.performClick();
                 }
             });
 
-            binding.card.setOnLongClickListener(v -> {
+            itemBinding.card.setOnLongClickListener(v -> {
                 if (isSelectionModeEnabled) {
                     return false;
                 }
 
                 isSelectionModeEnabled = true;
-                toggleLocalLibrary(binding.card, library, onLocalLibrarySelectedStateChangedListener);
+                toggleLocalLibrary(itemBinding.card, library, onLocalLibrarySelectedStateChangedListener);
                 return true;
             });
 
-            binding.materialSwitch.setChecked(false);
+            itemBinding.materialSwitch.setOnClickListener(null);
+            itemBinding.materialSwitch.setChecked(enabled);
             if (!notAssociatedWithProject) {
-
-                binding.materialSwitch.setOnClickListener(v -> onItemClicked(binding, library.getName()));
-
-                for (Map<String, Object> libraryMap : projectUsedLibs) {
-                    if (library.getName().equals(libraryMap.get("name").toString())) {
-                        binding.materialSwitch.setChecked(true);
-                    }
-                }
+                itemBinding.materialSwitch.setEnabled(true);
+                itemBinding.materialSwitch.setOnClickListener(v -> {
+                    onItemClicked(itemBinding, library.getName());
+                    styleModernLightCard(itemBinding.card, library.isSelected(), itemBinding.materialSwitch.isChecked());
+                    renderCategoryChips();
+                });
             } else {
-                binding.materialSwitch.setEnabled(false);
+                itemBinding.materialSwitch.setEnabled(false);
+            }
+        }
+
+        private void styleModernLightCard(MaterialCardView card, boolean selected, boolean enabled) {
+            card.setChecked(selected);
+            card.setRadius(dp(18));
+            card.setCardElevation(enabled || selected ? dp(3) : dp(1));
+            card.setStrokeWidth(dp(1));
+            if (selected) {
+                card.setCardBackgroundColor(Color.parseColor("#EFF6FF"));
+                card.setStrokeColor(Color.parseColor("#2563EB"));
+            } else if (enabled) {
+                card.setCardBackgroundColor(Color.parseColor("#F0FDF4"));
+                card.setStrokeColor(Color.parseColor("#86EFAC"));
+            } else {
+                card.setCardBackgroundColor(Color.WHITE);
+                card.setStrokeColor(Color.parseColor("#E2E8F0"));
             }
         }
 
         @Override
         public int getItemCount() {
-            return localLibraries.isEmpty() ? 0 : localLibraries.size();
+            return localLibraries.size();
         }
 
         public void setOnLocalLibrarySelectedStateChangedListener(
@@ -416,7 +647,7 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
         private void toggleLocalLibrary(MaterialCardView card, LocalLibrary library,
                                         @Nullable OnLocalLibrarySelectedStateChangedListener onLocalLibrarySelectedStateChangedListener) {
             library.setSelected(!library.isSelected());
-            bindSelectedState(card, library);
+            styleModernLightCard(card, library.isSelected(), isUsedLibrary(library.getName()));
             if (onLocalLibrarySelectedStateChangedListener != null) {
                 onLocalLibrarySelectedStateChangedListener.invoke(library);
             }
@@ -433,18 +664,13 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
             }
         }
 
-        private void bindSelectedState(MaterialCardView card, LocalLibrary library) {
-            card.setChecked(library.isSelected());
-        }
-
-        private void onItemClicked(ViewItemLocalLibBinding binding, String name) {
+        private void onItemClicked(ViewItemLocalLibBinding itemBinding, String name) {
             HashMap<String, Object> localLibrary;
-            if (!binding.materialSwitch.isChecked()) {
-                // Remove the library from the list
+            if (!itemBinding.materialSwitch.isChecked()) {
                 int indexToRemove = -1;
                 for (int i = 0; i < projectUsedLibs.size(); i++) {
                     Map<String, Object> libraryMap = projectUsedLibs.get(i);
-                    if (name.equals(libraryMap.get("name").toString())) {
+                    if (name.equals(String.valueOf(libraryMap.get("name")))) {
                         indexToRemove = i;
                         break;
                     }
@@ -453,11 +679,9 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
                     projectUsedLibs.remove(indexToRemove);
                 }
             } else {
-                // Add the library to the list
-                // Here, we need to find the dependency string if it exists
                 String dependency = null;
                 for (Map<String, Object> libraryMap : projectUsedLibs) {
-                    if (name.equals(libraryMap.get("name").toString())) {
+                    if (name.equals(String.valueOf(libraryMap.get("name")))) {
                         dependency = (String) libraryMap.get("dependency");
                         break;
                     }
@@ -495,52 +719,50 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
         @NonNull
         @Override
         public ViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
-            var binding = ViewItemLocalLibSearchBinding.inflate(LayoutInflater.from(parent.getContext()), parent, false);
-            return new ViewHolder(binding);
+            var itemBinding = ViewItemLocalLibSearchBinding.inflate(LayoutInflater.from(parent.getContext()), parent, false);
+            return new ViewHolder(itemBinding);
         }
 
         @Override
         public void onBindViewHolder(ViewHolder holder, int position) {
-            var binding = holder.binding;
+            var itemBinding = holder.binding;
             var library = filteredLocalLibraries.get(position);
+            boolean enabled = isUsedLibrary(library.getName());
 
-            binding.libraryName.setText(library.getName());
-            binding.librarySize.setText(library.getSize());
-            binding.libraryName.setSelected(true);
+            itemBinding.libraryName.setText(library.getName());
+            itemBinding.libraryName.setTextColor(Color.parseColor("#0F172A"));
+            itemBinding.librarySize.setText(buildMetaLine(library));
+            itemBinding.librarySize.setTextColor(Color.parseColor("#64748B"));
+            itemBinding.libraryName.setSelected(true);
 
-            binding.materialSwitch.setChecked(false);
+            itemBinding.materialSwitch.setOnClickListener(null);
+            itemBinding.materialSwitch.setChecked(enabled);
             if (!notAssociatedWithProject) {
+                itemBinding.materialSwitch.setEnabled(true);
+                itemBinding.getRoot().setOnClickListener(v -> itemBinding.materialSwitch.performClick());
 
-                binding.getRoot().setOnClickListener(v -> binding.materialSwitch.performClick());
-
-                binding.materialSwitch.setOnClickListener(v -> {
-                    onItemClicked(binding, library.getName());
-                    adapter.notifyItemChanged(position);
+                itemBinding.materialSwitch.setOnClickListener(v -> {
+                    onItemClicked(itemBinding, library.getName());
+                    renderCategoryChips();
+                    adapter.notifyDataSetChanged();
                 });
-
-                for (Map<String, Object> libraryMap : projectUsedLibs) {
-                    if (library.getName().equals(libraryMap.get("name").toString())) {
-                        binding.materialSwitch.setChecked(true);
-                    }
-                }
             } else {
-                binding.materialSwitch.setEnabled(false);
+                itemBinding.materialSwitch.setEnabled(false);
             }
         }
 
         @Override
         public int getItemCount() {
-            return filteredLocalLibraries.isEmpty() ? 0 : filteredLocalLibraries.size();
+            return filteredLocalLibraries.size();
         }
 
-        private void onItemClicked(ViewItemLocalLibSearchBinding binding, String name) {
+        private void onItemClicked(ViewItemLocalLibSearchBinding itemBinding, String name) {
             HashMap<String, Object> localLibrary;
-            if (!binding.materialSwitch.isChecked()) {
-                // Remove the library from the list
+            if (!itemBinding.materialSwitch.isChecked()) {
                 int indexToRemove = -1;
                 for (int i = 0; i < projectUsedLibs.size(); i++) {
                     Map<String, Object> libraryMap = projectUsedLibs.get(i);
-                    if (name.equals(libraryMap.get("name").toString())) {
+                    if (name.equals(String.valueOf(libraryMap.get("name")))) {
                         indexToRemove = i;
                         break;
                     }
@@ -549,11 +771,9 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
                     projectUsedLibs.remove(indexToRemove);
                 }
             } else {
-                // Add the library to the list
-                // Here, we need to find the dependency string if it exists
                 String dependency = null;
                 for (Map<String, Object> libraryMap : projectUsedLibs) {
-                    if (name.equals(libraryMap.get("name").toString())) {
+                    if (name.equals(String.valueOf(libraryMap.get("name")))) {
                         dependency = (String) libraryMap.get("dependency");
                         break;
                     }
@@ -570,19 +790,14 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
             if (query.isEmpty()) {
                 filteredLocalLibraries.addAll(localLibraries);
             } else {
+                String q = query.toLowerCase(Locale.US);
                 for (LocalLibrary library : localLibraries) {
-                    if (library.getName().toLowerCase().contains(query.toLowerCase())) {
+                    String meta = buildMetaLine(library).toLowerCase(Locale.US);
+                    if (library.getName().toLowerCase(Locale.US).contains(q) || meta.contains(q)) {
                         filteredLocalLibraries.add(library);
                     }
                 }
             }
-            // Sorts the filtered search results to ensure enabled libraries still appear at the top.
-            filteredLocalLibraries.sort((lib1, lib2) -> {
-                boolean isEnabled1 = isUsedLibrary(lib1.getName());
-                boolean isEnabled2 = isUsedLibrary(lib2.getName());
-                return Boolean.compare(isEnabled2, isEnabled1);
-            });
-
             notifyDataSetChanged();
         }
 
