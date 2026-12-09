@@ -27,6 +27,7 @@ import androidx.fragment.app.Fragment;
 import androidx.fragment.app.FragmentManager;
 import androidx.fragment.app.FragmentTransaction;
 
+import com.besome.sketch.design.DesignActivity;
 import com.besome.sketch.lib.base.BasePermissionAppCompatActivity;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.snackbar.Snackbar;
@@ -35,20 +36,31 @@ import com.google.firebase.FirebaseApp;
 import com.google.firebase.analytics.FirebaseAnalytics;
 import com.google.firebase.messaging.FirebaseMessaging;
 
-import java.io.File;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Objects;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
-import java.util.Objects;
 
 import a.a.a.DB;
 import a.a.a.DeviceUtils;
+import a.a.a.MapUtils;
+import a.a.a.lC;
+import mod.hey.studios.project.ProjectTracker;
 import mod.hey.studios.project.backup.BackupFactory;
 import mod.hey.studios.project.backup.BackupRestoreManager;
 import mod.hey.studios.util.Helper;
@@ -69,11 +81,22 @@ public class MainActivity extends BasePermissionAppCompatActivity {
     private static final String PROJECTS_FRAGMENT_TAG = "projects_fragment";
     private static final int MENU_IMPORT_SMART_ZIP = 9101;
     private String pendingZipTargetProjectId = null;
+    private boolean pendingZipCreateNewProject = false;
 
     private final ActivityResultLauncher<String[]> smartZipPickerLauncher =
             registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
-                if (uri != null && pendingZipTargetProjectId != null) {
-                    importSmartZipIntoProject(uri, pendingZipTargetProjectId);
+                if (uri != null) {
+                    if (pendingZipCreateNewProject) {
+                        pendingZipCreateNewProject = false;
+                        createNewProjectAndImportZip(uri);
+                    } else if (pendingZipTargetProjectId != null) {
+                        String targetId = pendingZipTargetProjectId;
+                        pendingZipTargetProjectId = null;
+                        importSmartZipIntoProject(uri, targetId, false);
+                    }
+                } else {
+                    pendingZipCreateNewProject = false;
+                    pendingZipTargetProjectId = null;
                 }
             });
     private static final String PROJECTS_STORE_FRAGMENT_TAG = "projects_store_fragment";
@@ -141,8 +164,6 @@ public class MainActivity extends BasePermissionAppCompatActivity {
             projectsFragment.refreshProjectsList();
         }
     }
-
-
 
     @Override
     public void onConfigurationChanged(@NonNull Configuration newConfig) {
@@ -383,143 +404,328 @@ public class MainActivity extends BasePermissionAppCompatActivity {
         if (drawerToggle.onOptionsItemSelected(item)) {
             return true;
         } else if (item.getItemId() == MENU_IMPORT_SMART_ZIP) {
-            showSmartZipProjectPicker();
+            showSmartZipModeDialog();
             return true;
         } else {
             return super.onOptionsItemSelected(item);
         }
     }
 
+    private void showSmartZipModeDialog() {
+        String[] options = new String[]{
+                "New Project (Auto-Create from ZIP)",
+                "Old Project (Clean Replace)"
+        };
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("Import ZIP")
+                .setItems(options, (dialog, which) -> {
+                    if (which == 0) {
+                        pendingZipCreateNewProject = true;
+                        pendingZipTargetProjectId = null;
+                        smartZipPickerLauncher.launch(new String[]{"application/zip", "application/octet-stream", "*/*"});
+                    } else {
+                        showSmartZipProjectPicker();
+                    }
+                })
+                .setNegativeButton(R.string.common_word_cancel, null)
+                .show();
+    }
+
     private void showSmartZipProjectPicker() {
-        File dataDir = new File(FileUtil.getExternalStorageDir(), ".sketchware/data");
-        File[] dirs = dataDir.listFiles();
-        ArrayList<String> projectIds = new ArrayList<>();
-        if (dirs != null) {
-            for (File f : dirs) {
-                if (f.isDirectory() && f.getName().matches("\\d+")) {
-                    projectIds.add(f.getName());
-                }
-            }
-        }
-        if (projectIds.isEmpty()) {
-            SketchwareUtil.toastError("Pehle ek project create karein, phir ZIP import karein.");
+        ArrayList<HashMap<String, Object>> projects = lC.a();
+        if (projects.isEmpty()) {
+            SketchwareUtil.toastError("Koi existing project nahi mila. New Project option use karein.");
             return;
         }
-        Collections.sort(projectIds, (a, b) -> Integer.compare(Integer.parseInt(b), Integer.parseInt(a)));
-        String[] labels = new String[projectIds.size()];
-        for (int i = 0; i < projectIds.size(); i++) {
-            labels[i] = "Project ID: " + projectIds.get(i);
+        Collections.sort(projects, (a, b) -> {
+            try {
+                int idA = Integer.parseInt(MapUtils.c(a, "sc_id"));
+                int idB = Integer.parseInt(MapUtils.c(b, "sc_id"));
+                return Integer.compare(idB, idA);
+            } catch (Exception e) {
+                return 0;
+            }
+        });
+
+        String[] projectIds = new String[projects.size()];
+        String[] labels = new String[projects.size()];
+        for (int i = 0; i < projects.size(); i++) {
+            HashMap<String, Object> p = projects.get(i);
+            String id = MapUtils.c(p, "sc_id");
+            String appName = MapUtils.c(p, "my_app_name");
+            String pkg = MapUtils.c(p, "my_sc_pkg_name");
+            projectIds[i] = id;
+            labels[i] = (appName.isEmpty() ? "Project" : appName) + " (" + pkg + ") • ID: " + id;
         }
+
         new MaterialAlertDialogBuilder(this)
-                .setTitle("Select Project for Smart ZIP Import")
+                .setTitle("Select Project (Old Files Auto-Clear)")
                 .setItems(labels, (dialog, which) -> {
-                    pendingZipTargetProjectId = projectIds.get(which);
+                    pendingZipCreateNewProject = false;
+                    pendingZipTargetProjectId = projectIds[which];
                     smartZipPickerLauncher.launch(new String[]{"application/zip", "application/octet-stream", "*/*"});
                 })
                 .setNegativeButton(R.string.common_word_cancel, null)
                 .show();
     }
 
-    private void importSmartZipIntoProject(Uri zipUri, String scId) {
-        SketchwareUtil.toast("Importing ZIP into Project " + scId + "...");
+    private void createNewProjectAndImportZip(Uri zipUri) {
+        SketchwareUtil.toast("Scanning ZIP & creating project...");
         Executors.newSingleThreadExecutor().execute(() -> {
-            int codeCount = 0;
-            int drawableCount = 0;
-            int layoutCount = 0;
-            int valuesCount = 0;
-            int otherResCount = 0;
-            boolean manifestImported = false;
+            try {
+                byte[] zipBytes = readAllBytesFromUri(zipUri);
+                String detectedPkg = detectPackageFromZipBytes(zipBytes);
+                String appName = deriveAppNameFromPackage(detectedPkg);
+                String wsName = appName.replaceAll("[^A-Za-z0-9]", "");
+                if (wsName.isEmpty()) wsName = lC.c();
 
-            File projectBase = new File(FileUtil.getExternalStorageDir(), ".sketchware/data/" + scId);
-            File javaDir = new File(projectBase, "files/java");
-            File resBase = new File(projectBase, "files/resource");
-            javaDir.mkdirs();
+                String newScId = lC.b();
+                HashMap<String, Object> projMap = new HashMap<>();
+                projMap.put("sc_id", newScId);
+                projMap.put("my_sc_pkg_name", detectedPkg);
+                projMap.put("my_app_name", appName);
+                projMap.put("my_ws_name", wsName);
+                projMap.put("sc_ver_code", "1");
+                projMap.put("sc_ver_name", "1.0");
+                projMap.put("sketchware_ver", 150);
+                projMap.put("proj_type", 0);
+                projMap.put("custom_icon", false);
+                projMap.put("isIconAdaptive", false);
+                projMap.put("color_accent", -16740915);
+                projMap.put("color_primary", -16740915);
+                projMap.put("color_primary_dark", -16743230);
+                projMap.put("color_control_highlight", 536907213);
+                projMap.put("color_control_normal", -11053224);
+                projMap.put("my_sc_reg_dt", new SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(new Date()));
 
-            try (InputStream is = getContentResolver().openInputStream(zipUri);
-                 ZipInputStream zis = new ZipInputStream(is)) {
-                ZipEntry entry;
-                byte[] buffer = new byte[8192];
-                while ((entry = zis.getNextEntry()) != null) {
-                    if (entry.isDirectory()) continue;
-                    String rawName = entry.getName().replace('\\', '/');
-                    String lower = rawName.toLowerCase();
-                    String baseName = rawName.contains("/") ? rawName.substring(rawName.lastIndexOf('/') + 1) : rawName;
-                    if (baseName.isEmpty() || baseName.startsWith(".") || lower.contains("__macosx/")) continue;
+                lC.a(newScId, projMap);
 
-                    File targetFile = null;
-                    if (baseName.equalsIgnoreCase("custom_AndroidManifest.xml") || baseName.equalsIgnoreCase("AndroidManifest.xml")) {
-                        targetFile = new File(projectBase, "custom_AndroidManifest.xml");
-                        manifestImported = true;
-                    } else if (lower.endsWith(".kt") || lower.endsWith(".java")) {
-                        targetFile = new File(javaDir, baseName);
-                        codeCount++;
-                    } else if (lower.contains("/drawable/") || lower.startsWith("drawable/")) {
-                        targetFile = new File(resBase, "drawable/" + baseName);
-                        drawableCount++;
-                    } else if (lower.contains("/layout/") || lower.startsWith("layout/")) {
-                        targetFile = new File(resBase, "layout/" + baseName);
-                        layoutCount++;
-                    } else if (lower.contains("/values-night/") || lower.startsWith("values-night/")) {
-                        targetFile = new File(resBase, "values-night/" + baseName);
-                        valuesCount++;
-                    } else if (lower.contains("/values/") || lower.startsWith("values/")) {
-                        targetFile = new File(resBase, "values/" + baseName);
-                        valuesCount++;
-                    } else if (lower.contains("/anim/") || lower.startsWith("anim/")) {
-                        targetFile = new File(resBase, "anim/" + baseName);
-                        otherResCount++;
-                    } else if (lower.contains("/color/") || lower.startsWith("color/")) {
-                        targetFile = new File(resBase, "color/" + baseName);
-                        otherResCount++;
-                    } else if (lower.contains("/menu/") || lower.startsWith("menu/")) {
-                        targetFile = new File(resBase, "menu/" + baseName);
-                        otherResCount++;
-                    } else if (lower.contains("/xml/") || lower.startsWith("xml/")) {
-                        targetFile = new File(resBase, "xml/" + baseName);
-                        otherResCount++;
-                    }
-
-                    if (targetFile != null) {
-                        File parent = targetFile.getParentFile();
-                        if (parent != null && !parent.exists()) parent.mkdirs();
-                        try (FileOutputStream fos = new FileOutputStream(targetFile)) {
-                            int len;
-                            while ((len = zis.read(buffer)) > 0) {
-                                fos.write(buffer, 0, len);
-                            }
-                        }
-                    }
-                    zis.closeEntry();
-                }
-
-                // Ensure D8 is saved as default dexer for this project
-                File buildCfg = new File(projectBase, "build_config");
-                if (!buildCfg.exists()) {
-                    FileUtil.writeFile(buildCfg.getAbsolutePath(), "{\"dexer\":\"D8\"}");
-                }
-
-                final String summary = "Smart ZIP Import Done (Project " + scId + "):\n"
-                        + "• Kotlin/Java: " + codeCount + "\n"
-                        + "• Drawables: " + drawableCount + "\n"
-                        + "• Layouts: " + layoutCount + "\n"
-                        + "• Values: " + valuesCount + "\n"
-                        + "• Other Res: " + otherResCount + "\n"
-                        + "• Custom Manifest: " + (manifestImported ? "Imported" : "Not in ZIP");
+                extractZipBytesIntoProject(zipBytes, newScId, false);
 
                 runOnUiThread(() -> {
-                    new MaterialAlertDialogBuilder(MainActivity.this)
-                            .setTitle("Import Complete")
-                            .setMessage(summary)
-                            .setPositiveButton(R.string.common_word_ok, null)
-                            .show();
                     if (projectsFragment != null) {
                         projectsFragment.refreshProjectsList();
+                    }
+                    SketchwareUtil.toast("Created " + appName + " (" + detectedPkg + ") • ID " + newScId);
+                    openProjectInDesignActivity(newScId);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> SketchwareUtil.toastError("Auto-create failed: " + e.getMessage(), Toast.LENGTH_LONG));
+            }
+        });
+    }
+
+    private void importSmartZipIntoProject(Uri zipUri, String scId, boolean autoOpen) {
+        SketchwareUtil.toast("Cleaning old files & importing into Project " + scId + "...");
+        Executors.newSingleThreadExecutor().execute(() -> {
+            try {
+                byte[] zipBytes = readAllBytesFromUri(zipUri);
+                String summary = extractZipBytesIntoProject(zipBytes, scId, true);
+
+                runOnUiThread(() -> {
+                    if (projectsFragment != null) {
+                        projectsFragment.refreshProjectsList();
+                    }
+                    if (autoOpen) {
+                        openProjectInDesignActivity(scId);
+                    } else {
+                        new MaterialAlertDialogBuilder(MainActivity.this)
+                                .setTitle("Clean Import Complete")
+                                .setMessage(summary)
+                                .setPositiveButton("Open Project", (d, w) -> openProjectInDesignActivity(scId))
+                                .setNegativeButton(R.string.common_word_ok, null)
+                                .show();
                     }
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> SketchwareUtil.toastError("ZIP import failed: " + e.getMessage(), Toast.LENGTH_LONG));
             }
         });
+    }
+
+    private String extractZipBytesIntoProject(byte[] zipBytes, String scId, boolean clearOldFiles) throws IOException {
+        int codeCount = 0;
+        int drawableCount = 0;
+        int layoutCount = 0;
+        int valuesCount = 0;
+        int otherResCount = 0;
+        boolean manifestImported = false;
+
+        File projectBase = new File(FileUtil.getExternalStorageDir(), ".sketchware/data/" + scId);
+        File javaDir = new File(projectBase, "files/java");
+        File resBase = new File(projectBase, "files/resource");
+
+        if (clearOldFiles) {
+            deleteDirContents(javaDir);
+            String[] resBuckets = {"drawable", "drawable-nodpi", "layout", "values", "values-night", "anim", "color", "menu", "xml"};
+            for (String bucket : resBuckets) {
+                deleteDirContents(new File(resBase, bucket));
+            }
+            File oldManifest = new File(projectBase, "custom_AndroidManifest.xml");
+            if (oldManifest.exists()) {
+                oldManifest.delete();
+            }
+        }
+
+        javaDir.mkdirs();
+
+        try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(zipBytes))) {
+            ZipEntry entry;
+            byte[] buffer = new byte[8192];
+            while ((entry = zis.getNextEntry()) != null) {
+                if (entry.isDirectory()) continue;
+                String rawName = entry.getName().replace('\\', '/');
+                String lower = rawName.toLowerCase(Locale.US);
+                String baseName = rawName.contains("/") ? rawName.substring(rawName.lastIndexOf('/') + 1) : rawName;
+                if (baseName.isEmpty() || baseName.startsWith(".") || lower.contains("__macosx/")) continue;
+
+                File targetFile = null;
+                if (baseName.equalsIgnoreCase("custom_AndroidManifest.xml") || baseName.equalsIgnoreCase("AndroidManifest.xml")) {
+                    targetFile = new File(projectBase, "custom_AndroidManifest.xml");
+                    manifestImported = true;
+                } else if (lower.endsWith(".kt") || lower.endsWith(".java")) {
+                    targetFile = new File(javaDir, baseName);
+                    codeCount++;
+                } else if (lower.contains("/drawable-nodpi/") || lower.startsWith("drawable-nodpi/")) {
+                    targetFile = new File(resBase, "drawable/" + baseName);
+                    drawableCount++;
+                } else if (lower.contains("/drawable/") || lower.startsWith("drawable/")) {
+                    targetFile = new File(resBase, "drawable/" + baseName);
+                    drawableCount++;
+                } else if (lower.contains("/layout/") || lower.startsWith("layout/")) {
+                    targetFile = new File(resBase, "layout/" + baseName);
+                    layoutCount++;
+                } else if (lower.contains("/values-night/") || lower.startsWith("values-night/")) {
+                    targetFile = new File(resBase, "values-night/" + baseName);
+                    valuesCount++;
+                } else if (lower.contains("/values/") || lower.startsWith("values/")) {
+                    targetFile = new File(resBase, "values/" + baseName);
+                    valuesCount++;
+                } else if (lower.contains("/anim/") || lower.startsWith("anim/")) {
+                    targetFile = new File(resBase, "anim/" + baseName);
+                    otherResCount++;
+                } else if (lower.contains("/color/") || lower.startsWith("color/")) {
+                    targetFile = new File(resBase, "color/" + baseName);
+                    otherResCount++;
+                } else if (lower.contains("/menu/") || lower.startsWith("menu/")) {
+                    targetFile = new File(resBase, "menu/" + baseName);
+                    otherResCount++;
+                } else if (lower.contains("/xml/") || lower.startsWith("xml/")) {
+                    targetFile = new File(resBase, "xml/" + baseName);
+                    otherResCount++;
+                }
+
+                if (targetFile != null) {
+                    File parent = targetFile.getParentFile();
+                    if (parent != null && !parent.exists()) parent.mkdirs();
+                    try (FileOutputStream fos = new FileOutputStream(targetFile)) {
+                        int len;
+                        while ((len = zis.read(buffer)) > 0) {
+                            fos.write(buffer, 0, len);
+                        }
+                    }
+                }
+                zis.closeEntry();
+            }
+        }
+
+        File buildCfg = new File(projectBase, "build_config");
+        if (!buildCfg.exists()) {
+            FileUtil.writeFile(buildCfg.getAbsolutePath(), "{\"dexer\":\"D8\"}");
+        }
+
+        return "Smart ZIP Import Done (Project " + scId + "):\n"
+                + "• Old Files Cleared: " + (clearOldFiles ? "Yes" : "Fresh Project") + "\n"
+                + "• Kotlin/Java: " + codeCount + "\n"
+                + "• Drawables: " + drawableCount + "\n"
+                + "• Layouts: " + layoutCount + "\n"
+                + "• Values: " + valuesCount + "\n"
+                + "• Other Res: " + otherResCount + "\n"
+                + "• Custom Manifest: " + (manifestImported ? "Imported" : "Not in ZIP");
+    }
+
+    private void openProjectInDesignActivity(String scId) {
+        Intent intent = new Intent(MainActivity.this, DesignActivity.class);
+        ProjectTracker.setScId(scId);
+        intent.putExtra("sc_id", scId);
+        intent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        startActivity(intent);
+    }
+
+    private byte[] readAllBytesFromUri(Uri uri) throws IOException {
+        try (InputStream is = getContentResolver().openInputStream(uri);
+             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            if (is == null) throw new IOException("Cannot open selected ZIP");
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = is.read(buf)) != -1) {
+                baos.write(buf, 0, n);
+            }
+            return baos.toByteArray();
+        }
+    }
+
+    private String detectPackageFromZipBytes(byte[] zipBytes) {
+        Pattern pkgPattern = Pattern.compile("^\\s*package\\s+([a-zA-Z_][a-zA-Z0-9_.]*)", Pattern.MULTILINE);
+        Pattern manifestPkgPattern = Pattern.compile("package\\s*=\\s*\"([a-zA-Z_][a-zA-Z0-9_.]*)\"");
+        String manifestFallback = null;
+
+        try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(zipBytes))) {
+            ZipEntry entry;
+            byte[] buf = new byte[4096];
+            while ((entry = zis.getNextEntry()) != null) {
+                if (entry.isDirectory()) continue;
+                String name = entry.getName().replace('\\', '/').toLowerCase(Locale.US);
+                if (name.contains("__macosx/")) continue;
+
+                if (name.endsWith(".kt") || name.endsWith(".java")) {
+                    ByteArrayOutputStream sb = new ByteArrayOutputStream();
+                    int len;
+                    while ((len = zis.read(buf)) > 0 && sb.size() < 4096) {
+                        sb.write(buf, 0, len);
+                    }
+                    String head = new String(sb.toByteArray(), StandardCharsets.UTF_8);
+                    Matcher m = pkgPattern.matcher(head);
+                    if (m.find()) {
+                        return m.group(1);
+                    }
+                } else if (name.endsWith("androidmanifest.xml") && manifestFallback == null) {
+                    ByteArrayOutputStream sb = new ByteArrayOutputStream();
+                    int len;
+                    while ((len = zis.read(buf)) > 0 && sb.size() < 8192) {
+                        sb.write(buf, 0, len);
+                    }
+                    String head = new String(sb.toByteArray(), StandardCharsets.UTF_8);
+                    Matcher m = manifestPkgPattern.matcher(head);
+                    if (m.find()) {
+                        manifestFallback = m.group(1);
+                    }
+                }
+                zis.closeEntry();
+            }
+        } catch (Exception ignored) {
+        }
+        return manifestFallback != null ? manifestFallback : "com.sketchware.imported";
+    }
+
+    private String deriveAppNameFromPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return "ImportedApp";
+        String[] parts = pkg.split("\\.");
+        String last = parts[parts.length - 1].replaceAll("[^A-Za-z0-9]", "");
+        if (last.isEmpty()) return "ImportedApp";
+        return Character.toUpperCase(last.charAt(0)) + last.substring(1);
+    }
+
+    private void deleteDirContents(File dir) {
+        if (dir == null || !dir.exists()) return;
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (child.isDirectory()) {
+                deleteDirContents(child);
+            }
+            child.delete();
+        }
     }
 
     @Override
