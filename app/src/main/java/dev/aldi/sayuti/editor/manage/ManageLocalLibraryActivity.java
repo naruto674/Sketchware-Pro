@@ -1,3 +1,4 @@
+
 package dev.aldi.sayuti.editor.manage;
 
 import static dev.aldi.sayuti.editor.manage.LocalLibrariesUtil.createLibraryMap;
@@ -7,6 +8,8 @@ import static dev.aldi.sayuti.editor.manage.LocalLibrariesUtil.getLocalLibFile;
 import static dev.aldi.sayuti.editor.manage.LocalLibrariesUtil.getLocalLibraries;
 import static dev.aldi.sayuti.editor.manage.LocalLibrariesUtil.rewriteLocalLibFile;
 
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -14,6 +17,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.text.Editable;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.text.format.DateUtils;
 import android.util.TypedValue;
@@ -21,6 +25,7 @@ import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -28,6 +33,7 @@ import android.widget.TextView;
 import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.appcompat.widget.SwitchCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -38,15 +44,21 @@ import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.gson.Gson;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileReader;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import a.a.a.MA;
 import a.a.a.UiUtils;
@@ -55,30 +67,37 @@ import mod.hey.studios.project.ProjectSettings;
 import mod.hey.studios.util.Helper;
 import pro.sketchware.R;
 import pro.sketchware.databinding.ManageLocallibrariesBinding;
-import pro.sketchware.databinding.ViewItemLocalLibBinding;
 import pro.sketchware.databinding.ViewItemLocalLibSearchBinding;
 import pro.sketchware.utility.AnalyticsHelper;
 import pro.sketchware.utility.FileUtil;
 import pro.sketchware.utility.SketchwareUtil;
 
 public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
+    private static final String PREF_NAME = "local_lib_categories_v2";
+    private static final String KEY_CUSTOM_CATS = "custom_categories";
+    private static final String KEY_LIB_CAT_PREFIX = "lib_cat_";
+
     private static final String CAT_ALL = "All";
+    private static final String CAT_LATEST_BATCH = "Latest Batch";
     private static final String CAT_ENABLED = "Enabled";
     private static final String CAT_UI = "UI & Glass";
     private static final String CAT_ANDROIDX = "AndroidX";
     private static final String CAT_KOTLIN = "Kotlin";
-    private static final String CAT_NETWORK = "Network & Data";
+    private static final String CAT_NETWORK = "Network";
     private static final String CAT_OTHER = "Other";
 
-    private static final String[] CATEGORIES = {
-            CAT_ALL, CAT_ENABLED, CAT_UI, CAT_ANDROIDX, CAT_KOTLIN, CAT_NETWORK, CAT_OTHER
+    private static final String[] BUILTIN_CATEGORIES = {
+            CAT_ALL, CAT_LATEST_BATCH, CAT_ENABLED, CAT_UI, CAT_ANDROIDX, CAT_KOTLIN, CAT_NETWORK, CAT_OTHER
     };
 
     private final LibraryAdapter adapter = new LibraryAdapter();
     private final SearchAdapter searchAdapter = new SearchAdapter();
     private final List<LocalLibrary> allLoadedLibraries = new ArrayList<>();
     private final Map<String, Long> libraryTimestamps = new HashMap<>();
+    private final Map<String, String> libraryPackages = new HashMap<>();
     private final Map<String, String> librarySources = new HashMap<>();
+    private final Map<String, Integer> libraryBatchIds = new HashMap<>();
+    private final Set<String> customCategories = new LinkedHashSet<>();
 
     private ArrayList<HashMap<String, Object>> projectUsedLibs = new ArrayList<>();
     private boolean notAssociatedWithProject;
@@ -87,25 +106,33 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
     private ManageLocallibrariesBinding binding;
     private String scId;
     private String selectedCategory = CAT_ALL;
+    private SharedPreferences prefs;
+
     private LinearLayout categoryChipRow;
+    private MaterialCardView batchBannerCard;
+    private TextView batchTitleView;
+    private TextView batchSubView;
+    private TextView btnEnableBatch;
+    private TextView btnDisableBatch;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         enableEdgeToEdgeNoContrast();
         super.onCreate(savedInstanceState);
+        prefs = getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        loadCustomCategories();
+
         binding = ManageLocallibrariesBinding.inflate(getLayoutInflater());
         setContentView(binding.getRoot());
 
         applyModernLightTheme();
-        setupCategoryBar();
+        setupHeaderPanels();
 
         {
             View view1 = binding.searchBar;
             ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) view1.getLayoutParams();
-
             int end = lp.getMarginEnd();
             int start = lp.getMarginStart();
-
             ViewCompat.setOnApplyWindowInsetsListener(view1, (v, i) -> {
                 Insets insets = i.getInsets(WindowInsetsCompat.Type.displayCutout());
                 lp.setMarginEnd(end + insets.right);
@@ -121,7 +148,6 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
             int top = view1.getPaddingTop();
             int right = view1.getPaddingRight();
             int bottom = view1.getPaddingBottom();
-
             ViewCompat.setOnApplyWindowInsetsListener(view1, (v, i) -> {
                 Insets insets = i.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
                 v.setPadding(left + insets.left, top + insets.top, right + insets.right, bottom);
@@ -135,7 +161,6 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
             int top = view1.getPaddingTop();
             int right = view1.getPaddingRight();
             int bottom = view1.getPaddingBottom();
-
             ViewCompat.setOnApplyWindowInsetsListener(view1, (v, i) -> {
                 Insets insets = i.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
                 v.setPadding(left + insets.left, top, right + insets.right, bottom + insets.bottom);
@@ -149,7 +174,6 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
             int top = view1.getPaddingTop();
             int right = view1.getPaddingRight();
             int bottom = view1.getPaddingBottom();
-
             ViewCompat.setOnApplyWindowInsetsListener(view1, (v, i) -> {
                 Insets insets = i.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
                 v.setPadding(left + insets.left, top, right + insets.right, bottom + insets.bottom);
@@ -161,7 +185,6 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
             View view1 = binding.downloadLibraryButton;
             ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) view1.getLayoutParams();
             int bottom = lp.bottomMargin;
-
             ViewCompat.setOnApplyWindowInsetsListener(view1, (v, i) -> {
                 Insets insets = i.getInsets(WindowInsetsCompat.Type.systemBars());
                 lp.bottomMargin = bottom + insets.bottom;
@@ -216,7 +239,6 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
                         runLoadLocalLibrariesTask();
                     });
                 });
-
                 return true;
             }
             return false;
@@ -226,7 +248,6 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
             if (getSupportFragmentManager().findFragmentByTag("library_downloader_dialog") != null) {
                 return;
             }
-
             Bundle bundle = new Bundle();
             bundle.putBoolean("notAssociatedWithProject", notAssociatedWithProject);
             bundle.putSerializable("buildSettings", buildSettings);
@@ -241,8 +262,7 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
 
         binding.searchView.getEditText().addTextChangedListener(new TextWatcher() {
             @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
-            }
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
 
             @Override
             public void afterTextChanged(Editable s) {
@@ -254,8 +274,7 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
             }
 
             @Override
-            public void onTextChanged(CharSequence newText, int start, int before, int count) {
-            }
+            public void onTextChanged(CharSequence newText, int start, int before, int count) {}
         });
 
         runLoadLocalLibrariesTask();
@@ -275,41 +294,143 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
     }
 
     private void applyModernLightTheme() {
-        binding.getRoot().setBackgroundColor(Color.parseColor("#F5F7FB"));
-        binding.appBarLayout.setBackgroundColor(Color.parseColor("#F5F7FB"));
-        binding.librariesList.setBackgroundColor(Color.parseColor("#F5F7FB"));
+        int bgLight = Color.parseColor("#F4F6FB");
+        binding.getRoot().setBackgroundColor(bgLight);
+        binding.appBarLayout.setBackgroundColor(bgLight);
+        binding.appBarLayout.setElevation(0f);
+        binding.librariesList.setBackgroundColor(bgLight);
         binding.librariesList.setClipToPadding(false);
+        binding.librariesList.setPadding(dp(12), dp(6), dp(12), dp(88));
         binding.searchBar.setBackgroundTintList(ColorStateList.valueOf(Color.WHITE));
-        binding.downloadLibraryButton.setBackgroundTintList(ColorStateList.valueOf(Color.parseColor("#2563EB")));
+        binding.searchBar.setStrokeColor(ColorStateList.valueOf(Color.parseColor("#E2E8F0")));
+        binding.searchBar.setStrokeWidth(dp(1));
+        binding.downloadLibraryButton.setBackgroundTintList(ColorStateList.valueOf(Color.parseColor("#0F172A")));
         binding.downloadLibraryButton.setTextColor(Color.WHITE);
         binding.downloadLibraryButton.setIconTint(ColorStateList.valueOf(Color.WHITE));
     }
 
-    private void setupCategoryBar() {
+    private void setupHeaderPanels() {
+        // 1. Horizontal Category Filter Strip
         HorizontalScrollView hsv = new HorizontalScrollView(this);
         hsv.setHorizontalScrollBarEnabled(false);
         hsv.setClipToPadding(false);
-        hsv.setPadding(dp(16), dp(4), dp(16), dp(10));
+        hsv.setPadding(dp(14), dp(2), dp(14), dp(8));
 
         categoryChipRow = new LinearLayout(this);
         categoryChipRow.setOrientation(LinearLayout.HORIZONTAL);
         categoryChipRow.setGravity(Gravity.CENTER_VERTICAL);
         hsv.addView(categoryChipRow);
-
         binding.appBarLayout.addView(hsv, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
         ));
+
+        // 2. Latest Download Batch Quick-Control Banner
+        batchBannerCard = new MaterialCardView(this);
+        batchBannerCard.setRadius(dp(16));
+        batchBannerCard.setCardElevation(dp(1));
+        batchBannerCard.setStrokeWidth(dp(1));
+        batchBannerCard.setStrokeColor(Color.parseColor("#DBEAFE"));
+        batchBannerCard.setCardBackgroundColor(Color.parseColor("#EFF6FF"));
+        batchBannerCard.setVisibility(View.GONE);
+
+        LinearLayout.LayoutParams bannerLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        bannerLp.setMargins(dp(14), dp(0), dp(14), dp(8));
+        batchBannerCard.setLayoutParams(bannerLp);
+
+        LinearLayout inner = new LinearLayout(this);
+        inner.setOrientation(LinearLayout.HORIZONTAL);
+        inner.setGravity(Gravity.CENTER_VERTICAL);
+        inner.setPadding(dp(14), dp(10), dp(12), dp(10));
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        textCol.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        batchTitleView = new TextView(this);
+        batchTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        batchTitleView.setTypeface(Typeface.DEFAULT_BOLD);
+        batchTitleView.setTextColor(Color.parseColor("#1E3A8A"));
+
+        batchSubView = new TextView(this);
+        batchSubView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        batchSubView.setTextColor(Color.parseColor("#3B82F6"));
+
+        textCol.addView(batchTitleView);
+        textCol.addView(batchSubView);
+        inner.addView(textCol);
+
+        btnEnableBatch = makePillAction("Enable All", Color.parseColor("#2563EB"), Color.WHITE);
+        btnEnableBatch.setOnClickListener(v -> toggleCurrentBatch(true));
+
+        btnDisableBatch = makePillAction("Off", Color.WHITE, Color.parseColor("#475569"));
+        LinearLayout.LayoutParams offLp = (LinearLayout.LayoutParams) btnDisableBatch.getLayoutParams();
+        offLp.setMarginStart(dp(6));
+        btnDisableBatch.setLayoutParams(offLp);
+        btnDisableBatch.setOnClickListener(v -> toggleCurrentBatch(false));
+
+        inner.addView(btnEnableBatch);
+        inner.addView(btnDisableBatch);
+        batchBannerCard.addView(inner);
+        binding.appBarLayout.addView(batchBannerCard);
+
         renderCategoryChips();
+    }
+
+    private TextView makePillAction(String text, int bgColor, int txtColor) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(txtColor);
+        tv.setPadding(dp(12), dp(6), dp(12), dp(6));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(999));
+        bg.setColor(bgColor);
+        if (bgColor == Color.WHITE) {
+            bg.setStroke(dp(1), Color.parseColor("#CBD5E1"));
+        }
+        tv.setBackground(bg);
+        tv.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+        return tv;
+    }
+
+    private void toggleCurrentBatch(boolean enable) {
+        if (notAssociatedWithProject) return;
+        int changed = 0;
+        for (LocalLibrary lib : allLoadedLibraries) {
+            Integer bId = libraryBatchIds.get(lib.getName());
+            if (bId != null && bId == 1) {
+                setLibraryEnabled(lib.getName(), enable);
+                changed++;
+            }
+        }
+        rewriteLocalLibFile(scId, new Gson().toJson(projectUsedLibs));
+        renderCategoryChips();
+        adapter.notifyDataSetChanged();
+        SketchwareUtil.toast((enable ? "Enabled " : "Disabled ") + changed + " libraries in Latest Batch");
     }
 
     private void renderCategoryChips() {
         if (categoryChipRow == null) return;
         categoryChipRow.removeAllViews();
 
-        for (String cat : CATEGORIES) {
+        List<String> allCats = new ArrayList<>();
+        for (String c : BUILTIN_CATEGORIES) allCats.add(c);
+        for (String c : customCategories) {
+            if (!allCats.contains(c)) allCats.add(c);
+        }
+
+        for (String cat : allCats) {
             int count = countForCategory(cat);
-            if (!CAT_ALL.equals(cat) && !CAT_ENABLED.equals(cat) && count == 0 && !allLoadedLibraries.isEmpty()) {
+            if (!CAT_ALL.equals(cat) && !CAT_ENABLED.equals(cat) && !CAT_LATEST_BATCH.equals(cat)
+                    && !customCategories.contains(cat) && count == 0 && !allLoadedLibraries.isEmpty()) {
                 continue;
             }
             boolean active = cat.equals(selectedCategory);
@@ -320,15 +441,15 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
             chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
             chip.setTypeface(Typeface.DEFAULT, active ? Typeface.BOLD : Typeface.NORMAL);
             chip.setTextColor(active ? Color.WHITE : Color.parseColor("#334155"));
-            chip.setPadding(dp(14), dp(7), dp(14), dp(7));
+            chip.setPadding(dp(14), dp(8), dp(14), dp(8));
 
             GradientDrawable bg = new GradientDrawable();
             bg.setCornerRadius(dp(999));
             if (active) {
-                bg.setColor(Color.parseColor("#2563EB"));
+                bg.setColor(Color.parseColor("#0F172A"));
             } else {
                 bg.setColor(Color.WHITE);
-                bg.setStroke(dp(1), Color.parseColor("#CBD5E1"));
+                bg.setStroke(dp(1), Color.parseColor("#DCE3EE"));
             }
             chip.setBackground(bg);
 
@@ -345,15 +466,75 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
             });
             categoryChipRow.addView(chip);
         }
+
+        // "+ Category" chip
+        TextView addChip = new TextView(this);
+        addChip.setText("+ Category");
+        addChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        addChip.setTypeface(Typeface.DEFAULT_BOLD);
+        addChip.setTextColor(Color.parseColor("#2563EB"));
+        addChip.setPadding(dp(14), dp(8), dp(14), dp(8));
+        GradientDrawable addBg = new GradientDrawable();
+        addBg.setCornerRadius(dp(999));
+        addBg.setColor(Color.parseColor("#EFF6FF"));
+        addBg.setStroke(dp(1), Color.parseColor("#BFDBFE"));
+        addChip.setBackground(addBg);
+        addChip.setOnClickListener(v -> showCreateCategoryDialog(null));
+        categoryChipRow.addView(addChip);
+    }
+
+    private void showCreateCategoryDialog(@Nullable String assignLibName) {
+        EditText et = new EditText(this);
+        et.setHint("e.g. LiquidGlass, Dialer, Firebase");
+        int pad = dp(20);
+        LinearLayout box = new LinearLayout(this);
+        box.setPadding(pad, dp(10), pad, 0);
+        box.addView(et, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("Create Custom Category")
+                .setView(box)
+                .setPositiveButton("Save", (d, w) -> {
+                    String name = et.getText().toString().trim();
+                    if (!name.isEmpty()) {
+                        customCategories.add(name);
+                        saveCustomCategories();
+                        if (assignLibName != null) {
+                            prefs.edit().putString(KEY_LIB_CAT_PREFIX + assignLibName, name).apply();
+                        }
+                        selectedCategory = name;
+                        renderCategoryChips();
+                        applyCategoryFilter();
+                    }
+                })
+                .setNegativeButton(R.string.common_word_cancel, null)
+                .show();
+    }
+
+    private void loadCustomCategories() {
+        String raw = prefs.getString(KEY_CUSTOM_CATS, "");
+        customCategories.clear();
+        if (!raw.isEmpty()) {
+            for (String s : raw.split("\\|\\|")) {
+                if (!s.trim().isEmpty()) customCategories.add(s.trim());
+            }
+        }
+    }
+
+    private void saveCustomCategories() {
+        prefs.edit().putString(KEY_CUSTOM_CATS, TextUtils.join("||", customCategories)).apply();
     }
 
     private int countForCategory(String cat) {
         if (CAT_ALL.equals(cat)) return allLoadedLibraries.size();
         int c = 0;
         for (LocalLibrary lib : allLoadedLibraries) {
-            if (CAT_ENABLED.equals(cat)) {
+            if (CAT_LATEST_BATCH.equals(cat)) {
+                Integer b = libraryBatchIds.get(lib.getName());
+                if (b != null && b == 1) c++;
+            } else if (CAT_ENABLED.equals(cat)) {
                 if (isUsedLibrary(lib.getName())) c++;
-            } else if (cat.equals(detectCategory(lib.getName()))) {
+            } else if (cat.equals(getEffectiveCategory(lib.getName()))) {
                 c++;
             }
         }
@@ -365,14 +546,30 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
         for (LocalLibrary lib : allLoadedLibraries) {
             if (CAT_ALL.equals(selectedCategory)) {
                 filtered.add(lib);
+            } else if (CAT_LATEST_BATCH.equals(selectedCategory)) {
+                Integer b = libraryBatchIds.get(lib.getName());
+                if (b != null && b == 1) filtered.add(lib);
             } else if (CAT_ENABLED.equals(selectedCategory)) {
                 if (isUsedLibrary(lib.getName())) filtered.add(lib);
-            } else if (selectedCategory.equals(detectCategory(lib.getName()))) {
+            } else if (selectedCategory.equals(getEffectiveCategory(lib.getName()))) {
                 filtered.add(lib);
             }
         }
         adapter.setLocalLibraries(filtered);
         binding.noContentLayout.setVisibility(filtered.isEmpty() ? View.VISIBLE : View.GONE);
+
+        int batchCount = countForCategory(CAT_LATEST_BATCH);
+        if (!notAssociatedWithProject && batchCount > 1 && (CAT_ALL.equals(selectedCategory) || CAT_LATEST_BATCH.equals(selectedCategory))) {
+            batchBannerCard.setVisibility(View.VISIBLE);
+            batchTitleView.setText("Latest Download Batch · " + batchCount + " folders");
+            long latestTs = allLoadedLibraries.isEmpty() ? 0L : getTimestamp(allLoadedLibraries.get(0).getName());
+            String ago = latestTs > 0L
+                    ? DateUtils.getRelativeTimeSpanString(latestTs, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString()
+                    : "Recent";
+            batchSubView.setText("Downloaded together " + ago + " · 1-tap toggle all");
+        } else {
+            batchBannerCard.setVisibility(View.GONE);
+        }
     }
 
     private void runLoadLocalLibrariesTask() {
@@ -411,9 +608,7 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
     private long getSelectedLocalLibrariesCount() {
         long count = 0;
         for (LocalLibrary library : getAdapterLocalLibraries()) {
-            if (library.isSelected()) {
-                count++;
-            }
+            if (library.isSelected()) count++;
         }
         return count;
     }
@@ -427,8 +622,13 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
         }
 
         libraryTimestamps.clear();
+        libraryPackages.clear();
         librarySources.clear();
+        libraryBatchIds.clear();
+
         File libsRoot = new File(FileUtil.getExternalStorageDir(), ".sketchware/libs/local_libs");
+        Pattern pkgPat = Pattern.compile("package\\s*=\\s*\"([^\"]+)\"");
+
         for (LocalLibrary lib : localLibraries) {
             String name = lib.getName();
             File libDir = new File(libsRoot, name);
@@ -440,17 +640,32 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
                 }
             }
             libraryTimestamps.put(name, latestMod);
-            librarySources.put(name, detectSourceOrigin(name));
+
+            String pkg = readManifestPackage(new File(libDir, "AndroidManifest.xml"), pkgPat);
+            libraryPackages.put(name, pkg);
+            librarySources.put(name, detectSourceOrigin(name, pkg));
         }
 
-        // Latest downloaded ALWAYS appears at the top!
+        // Strict Latest Downloaded First
         localLibraries.sort((lib1, lib2) -> {
-            long t1 = libraryTimestamps.containsKey(lib1.getName()) ? libraryTimestamps.get(lib1.getName()) : 0L;
-            long t2 = libraryTimestamps.containsKey(lib2.getName()) ? libraryTimestamps.get(lib2.getName()) : 0L;
+            long t1 = getTimestamp(lib1.getName());
+            long t2 = getTimestamp(lib2.getName());
             int cmp = Long.compare(t2, t1);
             if (cmp != 0) return cmp;
             return lib1.getName().compareToIgnoreCase(lib2.getName());
         });
+
+        // Cluster downloads within 90 seconds into numbered Download Batches (Batch #1 = Latest!)
+        int currentBatch = 1;
+        long prevTs = -1L;
+        for (LocalLibrary lib : localLibraries) {
+            long ts = getTimestamp(lib.getName());
+            if (prevTs != -1L && Math.abs(prevTs - ts) > 90_000L) {
+                currentBatch++;
+            }
+            libraryBatchIds.put(lib.getName(), currentBatch);
+            prevTs = ts;
+        }
 
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
@@ -461,17 +676,41 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
         });
     }
 
-    private String detectCategory(String name) {
-        String n = name.toLowerCase(Locale.US);
+    private String readManifestPackage(File manifest, Pattern pkgPat) {
+        if (!manifest.exists()) return "";
+        try (BufferedReader br = new BufferedReader(new FileReader(manifest))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            int lines = 0;
+            while ((line = br.readLine()) != null && lines < 15) {
+                sb.append(line).append(' ');
+                lines++;
+            }
+            Matcher m = pkgPat.matcher(sb.toString());
+            if (m.find()) return m.group(1);
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    private long getTimestamp(String name) {
+        Long ts = libraryTimestamps.get(name);
+        return ts != null ? ts : 0L;
+    }
+
+    private String getEffectiveCategory(String name) {
+        String custom = prefs.getString(KEY_LIB_CAT_PREFIX + name, null);
+        if (custom != null && !custom.isEmpty()) return custom;
+
+        String n = (name + " " + libraryPackages.getOrDefault(name, "")).toLowerCase(Locale.US);
         if (n.contains("liquidglass") || n.contains("material") || n.contains("lottie")
                 || n.contains("glide") || n.contains("coil") || n.contains("shimmer")
                 || n.contains("recyclerview") || n.contains("constraintlayout")
                 || n.contains("cardview") || n.contains("viewpager") || n.contains("swiperefresh")) {
             return CAT_UI;
         }
-        if (n.startsWith("androidx") || n.contains("appcompat") || n.contains("core-ktx")
-                || n.contains("lifecycle") || n.contains("fragment") || n.contains("activity")
-                || n.contains("vectordrawable") || n.contains("annotation")) {
+        if (n.startsWith("androidx") || n.contains("androidx.") || n.contains("appcompat")
+                || n.contains("core-ktx") || n.contains("lifecycle") || n.contains("fragment")
+                || n.contains("activity") || n.contains("vectordrawable") || n.contains("annotation")) {
             return CAT_ANDROIDX;
         }
         if (n.contains("kotlin") || n.contains("coroutine") || n.contains("jetbrains")) {
@@ -485,29 +724,18 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
         return CAT_OTHER;
     }
 
-    private String detectSourceOrigin(String name) {
-        String n = name.toLowerCase(Locale.US);
-        if (n.contains("liquidglass") || n.startsWith("com.github.") || n.contains("jitpack")) {
-            return "GitHub / JitPack";
+    private String detectSourceOrigin(String name, String pkg) {
+        String combined = (name + " " + pkg).toLowerCase(Locale.US);
+        if (combined.contains("liquidglass") || combined.contains("qwea0") || combined.startsWith("com.github.")) {
+            return "GitHub · JitPack";
         }
-        if (n.startsWith("androidx") || n.startsWith("com.google.android.material")) {
+        if (combined.contains("androidx") || combined.contains("com.google.android")) {
             return "Google Maven";
         }
-        if (n.contains("kotlin") || n.contains("jetbrains")) {
-            return "JetBrains / Maven";
+        if (combined.contains("kotlin") || combined.contains("jetbrains")) {
+            return "JetBrains";
         }
         return "Maven Central";
-    }
-
-    private String buildMetaLine(LocalLibrary library) {
-        String name = library.getName();
-        String cat = detectCategory(name);
-        String src = librarySources.containsKey(name) ? librarySources.get(name) : "Maven";
-        long ts = libraryTimestamps.containsKey(name) ? libraryTimestamps.get(name) : 0L;
-        String timeStr = ts > 0L
-                ? DateUtils.getRelativeTimeSpanString(ts, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString()
-                : "Saved";
-        return timeStr + " · " + cat + " · " + src + " · " + library.getSize();
     }
 
     private boolean isUsedLibrary(String libraryName) {
@@ -519,6 +747,77 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
             }
         }
         return false;
+    }
+
+    private void setLibraryEnabled(String name, boolean enable) {
+        if (notAssociatedWithProject) return;
+        int idx = -1;
+        for (int i = 0; i < projectUsedLibs.size(); i++) {
+            if (name.equals(String.valueOf(projectUsedLibs.get(i).get("name")))) {
+                idx = i;
+                break;
+            }
+        }
+        if (enable && idx == -1) {
+            projectUsedLibs.add(createLibraryMap(name, null));
+            AnalyticsHelper.logAddLibrary(ManageLocalLibraryActivity.this, name, "local_library");
+        } else if (!enable && idx != -1) {
+            projectUsedLibs.remove(idx);
+        }
+    }
+
+    private void showLibraryDetailsDialog(LocalLibrary lib) {
+        String name = lib.getName();
+        String pkg = libraryPackages.getOrDefault(name, "");
+        String src = librarySources.getOrDefault(name, "Maven Central");
+        String cat = getEffectiveCategory(name);
+        Integer batch = libraryBatchIds.get(name);
+        long ts = getTimestamp(name);
+        String timeStr = ts > 0L
+                ? DateUtils.getRelativeTimeSpanString(ts, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString()
+                : "Unknown";
+
+        String info = "Folder: " + name + "\n"
+                + (pkg.isEmpty() ? "" : "Package: " + pkg + "\n")
+                + "Source: " + src + "\n"
+                + "Category: " + cat + "\n"
+                + "Download Batch: #" + (batch != null ? batch : 1) + " (" + timeStr + ")\n"
+                + "Size: " + lib.getSize();
+
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("Dependency Details")
+                .setMessage(info)
+                .setPositiveButton("Change Category", (d, w) -> showCategoryPickerForLibrary(name))
+                .setNegativeButton(R.string.common_word_ok, null)
+                .show();
+    }
+
+    private void showCategoryPickerForLibrary(String libName) {
+        List<String> cats = new ArrayList<>();
+        cats.add(CAT_UI);
+        cats.add(CAT_ANDROIDX);
+        cats.add(CAT_KOTLIN);
+        cats.add(CAT_NETWORK);
+        cats.add(CAT_OTHER);
+        for (String c : customCategories) {
+            if (!cats.contains(c)) cats.add(c);
+        }
+        cats.add("+ Create New Category...");
+        String[] arr = cats.toArray(new String[0]);
+
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("Move to Category")
+                .setItems(arr, (d, which) -> {
+                    if (which == arr.length - 1) {
+                        showCreateCategoryDialog(libName);
+                    } else {
+                        prefs.edit().putString(KEY_LIB_CAT_PREFIX + libName, arr[which]).apply();
+                        renderCategoryChips();
+                        applyCategoryFilter();
+                    }
+                })
+                .setNegativeButton(R.string.common_word_cancel, null)
+                .show();
     }
 
     private int dp(int value) {
@@ -568,58 +867,224 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
         @NonNull
         @Override
         public ViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
-            return new ViewHolder(ViewItemLocalLibBinding.inflate(LayoutInflater.from(parent.getContext()), parent, false));
+            MaterialCardView card = new MaterialCardView(parent.getContext());
+            RecyclerView.LayoutParams clp = new RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            clp.setMargins(dp(4), dp(4), dp(4), dp(6));
+            card.setLayoutParams(clp);
+            card.setRadius(dp(18));
+            card.setCheckable(true);
+
+            LinearLayout root = new LinearLayout(parent.getContext());
+            root.setOrientation(LinearLayout.HORIZONTAL);
+            root.setGravity(Gravity.CENTER_VERTICAL);
+            root.setPadding(dp(14), dp(13), dp(14), dp(13));
+
+            // Left Category Monogram Badge
+            TextView badge = new TextView(parent.getContext());
+            badge.setGravity(Gravity.CENTER);
+            badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            badge.setTypeface(Typeface.DEFAULT_BOLD);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(42), dp(42));
+            badge.setLayoutParams(blp);
+            root.addView(badge);
+
+            // Center Column
+            LinearLayout center = new LinearLayout(parent.getContext());
+            center.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            mlp.setMarginStart(dp(12));
+            mlp.setMarginEnd(dp(8));
+            center.setLayoutParams(mlp);
+
+            LinearLayout titleRow = new LinearLayout(parent.getContext());
+            titleRow.setOrientation(LinearLayout.HORIZONTAL);
+            titleRow.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView tvTitle = new TextView(parent.getContext());
+            tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+            tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            tvTitle.setTextColor(Color.parseColor("#0F172A"));
+            tvTitle.setSingleLine(true);
+            tvTitle.setEllipsize(TextUtils.TruncateAt.MARQUEE);
+            tvTitle.setMarqueeRepeatLimit(-1);
+            tvTitle.setSelected(true);
+            tvTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView tvNew = new TextView(parent.getContext());
+            tvNew.setText("NEW");
+            tvNew.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+            tvNew.setTypeface(Typeface.DEFAULT_BOLD);
+            tvNew.setTextColor(Color.parseColor("#15803D"));
+            tvNew.setPadding(dp(7), dp(2), dp(7), dp(2));
+            GradientDrawable newBg = new GradientDrawable();
+            newBg.setCornerRadius(dp(999));
+            newBg.setColor(Color.parseColor("#DCFCE7"));
+            tvNew.setBackground(newBg);
+            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            nlp.setMarginStart(dp(6));
+            tvNew.setLayoutParams(nlp);
+
+            titleRow.addView(tvTitle);
+            titleRow.addView(tvNew);
+
+            TextView tvPkg = new TextView(parent.getContext());
+            tvPkg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            tvPkg.setTextColor(Color.parseColor("#64748B"));
+            tvPkg.setSingleLine(true);
+            tvPkg.setEllipsize(TextUtils.TruncateAt.END);
+
+            LinearLayout pillsRow = new LinearLayout(parent.getContext());
+            pillsRow.setOrientation(LinearLayout.HORIZONTAL);
+            pillsRow.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams prlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            prlp.topMargin = dp(6);
+            pillsRow.setLayoutParams(prlp);
+
+            TextView pillCat = makeTagPill(parent.getContext(), Color.parseColor("#EEF2FF"), Color.parseColor("#4338CA"));
+            TextView pillSrc = makeTagPill(parent.getContext(), Color.parseColor("#F1F5F9"), Color.parseColor("#475569"));
+            TextView tvMeta = new TextView(parent.getContext());
+            tvMeta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            tvMeta.setTextColor(Color.parseColor("#94A3B8"));
+            tvMeta.setSingleLine(true);
+            tvMeta.setEllipsize(TextUtils.TruncateAt.END);
+
+            pillsRow.addView(pillCat);
+            pillsRow.addView(pillSrc);
+            pillsRow.addView(tvMeta);
+
+            center.addView(titleRow);
+            center.addView(tvPkg);
+            center.addView(pillsRow);
+            root.addView(center);
+
+            SwitchCompat sw = new SwitchCompat(parent.getContext());
+            root.addView(sw);
+
+            card.addView(root);
+            return new ViewHolder(card, badge, tvTitle, tvNew, tvPkg, pillCat, pillSrc, tvMeta, sw);
+        }
+
+        private TextView makeTagPill(Context ctx, int bgColor, int txtColor) {
+            TextView tv = new TextView(ctx);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            tv.setTypeface(Typeface.DEFAULT_BOLD);
+            tv.setTextColor(txtColor);
+            tv.setPadding(dp(8), dp(2), dp(8), dp(2));
+            GradientDrawable gd = new GradientDrawable();
+            gd.setCornerRadius(dp(8));
+            gd.setColor(bgColor);
+            tv.setBackground(gd);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            lp.setMarginEnd(dp(6));
+            tv.setLayoutParams(lp);
+            return tv;
         }
 
         @Override
-        public void onBindViewHolder(ViewHolder holder, int position) {
-            var itemBinding = holder.binding;
-            var library = localLibraries.get(position);
-            boolean enabled = isUsedLibrary(library.getName());
+        public void onBindViewHolder(ViewHolder h, int position) {
+            LocalLibrary library = localLibraries.get(position);
+            String name = library.getName();
+            boolean enabled = isUsedLibrary(name);
+            String cat = getEffectiveCategory(name);
+            String src = librarySources.getOrDefault(name, "Maven Central");
+            String pkg = libraryPackages.getOrDefault(name, "");
+            long ts = getTimestamp(name);
+            Integer batch = libraryBatchIds.get(name);
 
-            itemBinding.libraryName.setText(library.getName());
-            itemBinding.libraryName.setTextColor(Color.parseColor("#0F172A"));
-            itemBinding.librarySize.setText(buildMetaLine(library));
-            itemBinding.librarySize.setTextColor(Color.parseColor("#64748B"));
-            itemBinding.libraryName.setSelected(true);
+            h.tvTitle.setText(name);
+            h.tvPkg.setText(pkg.isEmpty() ? ("Batch #" + (batch != null ? batch : 1)) : (pkg + " · Batch #" + (batch != null ? batch : 1)));
+            h.pillCat.setText(cat);
+            h.pillSrc.setText(src);
+            String ago = ts > 0L
+                    ? DateUtils.getRelativeTimeSpanString(ts, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString()
+                    : "";
+            h.tvMeta.setText((ago.isEmpty() ? "" : ago + " · ") + library.getSize());
 
-            styleModernLightCard(itemBinding.card, library.isSelected(), enabled);
+            boolean isRecent = ts > 0L && (System.currentTimeMillis() - ts) < 15 * 60_000L;
+            h.tvNew.setVisibility(isRecent ? View.VISIBLE : View.GONE);
 
-            itemBinding.card.setOnClickListener(v -> {
+            styleBadge(h.badge, cat, name);
+            styleModernCard(h.card, library.isSelected(), enabled);
+
+            h.pillCat.setOnClickListener(v -> showCategoryPickerForLibrary(name));
+
+            h.card.setOnClickListener(v -> {
                 if (isSelectionModeEnabled) {
-                    toggleLocalLibrary(itemBinding.card, library, onLocalLibrarySelectedStateChangedListener);
+                    toggleLocalLibrary(h.card, library, onLocalLibrarySelectedStateChangedListener);
                 } else if (!notAssociatedWithProject) {
-                    itemBinding.materialSwitch.performClick();
+                    h.sw.performClick();
+                } else {
+                    showLibraryDetailsDialog(library);
                 }
             });
 
-            itemBinding.card.setOnLongClickListener(v -> {
-                if (isSelectionModeEnabled) {
-                    return false;
+            h.card.setOnLongClickListener(v -> {
+                if (!isSelectionModeEnabled) {
+                    showLibraryDetailsDialog(library);
                 }
-
-                isSelectionModeEnabled = true;
-                toggleLocalLibrary(itemBinding.card, library, onLocalLibrarySelectedStateChangedListener);
                 return true;
             });
 
-            itemBinding.materialSwitch.setOnClickListener(null);
-            itemBinding.materialSwitch.setChecked(enabled);
+            h.sw.setOnCheckedChangeListener(null);
+            h.sw.setChecked(enabled);
             if (!notAssociatedWithProject) {
-                itemBinding.materialSwitch.setEnabled(true);
-                itemBinding.materialSwitch.setOnClickListener(v -> {
-                    onItemClicked(itemBinding, library.getName());
-                    styleModernLightCard(itemBinding.card, library.isSelected(), itemBinding.materialSwitch.isChecked());
+                h.sw.setEnabled(true);
+                h.sw.setOnClickListener(v -> {
+                    boolean nowChecked = h.sw.isChecked();
+                    setLibraryEnabled(name, nowChecked);
+                    rewriteLocalLibFile(scId, new Gson().toJson(projectUsedLibs));
+                    styleModernCard(h.card, library.isSelected(), nowChecked);
                     renderCategoryChips();
                 });
             } else {
-                itemBinding.materialSwitch.setEnabled(false);
+                h.sw.setEnabled(false);
             }
         }
 
-        private void styleModernLightCard(MaterialCardView card, boolean selected, boolean enabled) {
+        private void styleBadge(TextView badge, String cat, String name) {
+            int bgColor;
+            int fgColor;
+            String code;
+            if (CAT_UI.equals(cat)) {
+                bgColor = Color.parseColor("#E0F2FE");
+                fgColor = Color.parseColor("#0284C7");
+                code = "UI";
+            } else if (CAT_ANDROIDX.equals(cat)) {
+                bgColor = Color.parseColor("#EEF2FF");
+                fgColor = Color.parseColor("#4F46E5");
+                code = "AX";
+            } else if (CAT_KOTLIN.equals(cat)) {
+                bgColor = Color.parseColor("#F3E8FF");
+                fgColor = Color.parseColor("#7E22CE");
+                code = "KT";
+            } else if (CAT_NETWORK.equals(cat)) {
+                bgColor = Color.parseColor("#FEF3C7");
+                fgColor = Color.parseColor("#B45309");
+                code = "NW";
+            } else {
+                bgColor = Color.parseColor("#F1F5F9");
+                fgColor = Color.parseColor("#334155");
+                code = name.length() >= 2 ? name.substring(0, 2).toUpperCase(Locale.US) : "LB";
+            }
+            badge.setText(code);
+            badge.setTextColor(fgColor);
+            GradientDrawable gd = new GradientDrawable();
+            gd.setCornerRadius(dp(13));
+            gd.setColor(bgColor);
+            badge.setBackground(gd);
+        }
+
+        private void styleModernCard(MaterialCardView card, boolean selected, boolean enabled) {
             card.setChecked(selected);
-            card.setRadius(dp(18));
             card.setCardElevation(enabled || selected ? dp(3) : dp(1));
             card.setStrokeWidth(dp(1));
             if (selected) {
@@ -645,70 +1110,45 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
         }
 
         private void toggleLocalLibrary(MaterialCardView card, LocalLibrary library,
-                                        @Nullable OnLocalLibrarySelectedStateChangedListener onLocalLibrarySelectedStateChangedListener) {
+                                        @Nullable OnLocalLibrarySelectedStateChangedListener listener) {
             library.setSelected(!library.isSelected());
-            styleModernLightCard(card, library.isSelected(), isUsedLibrary(library.getName()));
-            if (onLocalLibrarySelectedStateChangedListener != null) {
-                onLocalLibrarySelectedStateChangedListener.invoke(library);
-            }
-            if (library.isSelected() && isUsedLibrary(library.getName())) {
-                new MaterialAlertDialogBuilder(ManageLocalLibraryActivity.this)
-                        .setTitle(R.string.common_word_warning)
-                        .setMessage(Helper.getResString(R.string.local_library_library_in_use_warning, library.getName()))
-                        .setPositiveButton(R.string.common_word_yes, (dialog, which) -> dialog.dismiss())
-                        .setNegativeButton(R.string.common_word_cancel, (dialog, which) -> {
-                            toggleLocalLibrary(card, library, onLocalLibrarySelectedStateChangedListener);
-                            dialog.dismiss();
-                        })
-                        .show();
-            }
-        }
-
-        private void onItemClicked(ViewItemLocalLibBinding itemBinding, String name) {
-            HashMap<String, Object> localLibrary;
-            if (!itemBinding.materialSwitch.isChecked()) {
-                int indexToRemove = -1;
-                for (int i = 0; i < projectUsedLibs.size(); i++) {
-                    Map<String, Object> libraryMap = projectUsedLibs.get(i);
-                    if (name.equals(String.valueOf(libraryMap.get("name")))) {
-                        indexToRemove = i;
-                        break;
-                    }
-                }
-                if (indexToRemove != -1) {
-                    projectUsedLibs.remove(indexToRemove);
-                }
-            } else {
-                String dependency = null;
-                for (Map<String, Object> libraryMap : projectUsedLibs) {
-                    if (name.equals(String.valueOf(libraryMap.get("name")))) {
-                        dependency = (String) libraryMap.get("dependency");
-                        break;
-                    }
-                }
-                localLibrary = createLibraryMap(name, dependency);
-                projectUsedLibs.add(localLibrary);
-                AnalyticsHelper.logAddLibrary(ManageLocalLibraryActivity.this, name, "local_library");
-            }
-            rewriteLocalLibFile(scId, new Gson().toJson(projectUsedLibs));
+            styleModernCard(card, library.isSelected(), isUsedLibrary(library.getName()));
+            if (listener != null) listener.invoke(library);
         }
 
         public List<LocalLibrary> getLocalLibraries() {
             return localLibraries;
         }
 
-        public void setLocalLibraries(List<LocalLibrary> localLibraries) {
+        public void setLocalLibraries(List<LocalLibrary> list) {
             this.localLibraries.clear();
-            this.localLibraries.addAll(localLibraries);
+            this.localLibraries.addAll(list);
             notifyDataSetChanged();
         }
 
         public static class ViewHolder extends RecyclerView.ViewHolder {
-            private final ViewItemLocalLibBinding binding;
+            final MaterialCardView card;
+            final TextView badge;
+            final TextView tvTitle;
+            final TextView tvNew;
+            final TextView tvPkg;
+            final TextView pillCat;
+            final TextView pillSrc;
+            final TextView tvMeta;
+            final SwitchCompat sw;
 
-            public ViewHolder(@NonNull ViewItemLocalLibBinding binding) {
-                super(binding.getRoot());
-                this.binding = binding;
+            ViewHolder(MaterialCardView card, TextView badge, TextView tvTitle, TextView tvNew,
+                       TextView tvPkg, TextView pillCat, TextView pillSrc, TextView tvMeta, SwitchCompat sw) {
+                super(card);
+                this.card = card;
+                this.badge = badge;
+                this.tvTitle = tvTitle;
+                this.tvNew = tvNew;
+                this.tvPkg = tvPkg;
+                this.pillCat = pillCat;
+                this.pillSrc = pillSrc;
+                this.tvMeta = tvMeta;
+                this.sw = sw;
             }
         }
     }
@@ -727,11 +1167,12 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
         public void onBindViewHolder(ViewHolder holder, int position) {
             var itemBinding = holder.binding;
             var library = filteredLocalLibraries.get(position);
-            boolean enabled = isUsedLibrary(library.getName());
+            String name = library.getName();
+            boolean enabled = isUsedLibrary(name);
 
-            itemBinding.libraryName.setText(library.getName());
+            itemBinding.libraryName.setText(name);
             itemBinding.libraryName.setTextColor(Color.parseColor("#0F172A"));
-            itemBinding.librarySize.setText(buildMetaLine(library));
+            itemBinding.librarySize.setText(getEffectiveCategory(name) + " · " + librarySources.getOrDefault(name, "Maven") + " · " + library.getSize());
             itemBinding.librarySize.setTextColor(Color.parseColor("#64748B"));
             itemBinding.libraryName.setSelected(true);
 
@@ -740,9 +1181,9 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
             if (!notAssociatedWithProject) {
                 itemBinding.materialSwitch.setEnabled(true);
                 itemBinding.getRoot().setOnClickListener(v -> itemBinding.materialSwitch.performClick());
-
                 itemBinding.materialSwitch.setOnClickListener(v -> {
-                    onItemClicked(itemBinding, library.getName());
+                    setLibraryEnabled(name, itemBinding.materialSwitch.isChecked());
+                    rewriteLocalLibFile(scId, new Gson().toJson(projectUsedLibs));
                     renderCategoryChips();
                     adapter.notifyDataSetChanged();
                 });
@@ -756,35 +1197,6 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
             return filteredLocalLibraries.size();
         }
 
-        private void onItemClicked(ViewItemLocalLibSearchBinding itemBinding, String name) {
-            HashMap<String, Object> localLibrary;
-            if (!itemBinding.materialSwitch.isChecked()) {
-                int indexToRemove = -1;
-                for (int i = 0; i < projectUsedLibs.size(); i++) {
-                    Map<String, Object> libraryMap = projectUsedLibs.get(i);
-                    if (name.equals(String.valueOf(libraryMap.get("name")))) {
-                        indexToRemove = i;
-                        break;
-                    }
-                }
-                if (indexToRemove != -1) {
-                    projectUsedLibs.remove(indexToRemove);
-                }
-            } else {
-                String dependency = null;
-                for (Map<String, Object> libraryMap : projectUsedLibs) {
-                    if (name.equals(String.valueOf(libraryMap.get("name")))) {
-                        dependency = (String) libraryMap.get("dependency");
-                        break;
-                    }
-                }
-                localLibrary = createLibraryMap(name, dependency);
-                projectUsedLibs.add(localLibrary);
-                AnalyticsHelper.logAddLibrary(ManageLocalLibraryActivity.this, name, "local_library");
-            }
-            rewriteLocalLibFile(scId, new Gson().toJson(projectUsedLibs));
-        }
-
         public void filter(List<LocalLibrary> localLibraries, String query) {
             filteredLocalLibraries.clear();
             if (query.isEmpty()) {
@@ -792,8 +1204,14 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
             } else {
                 String q = query.toLowerCase(Locale.US);
                 for (LocalLibrary library : localLibraries) {
-                    String meta = buildMetaLine(library).toLowerCase(Locale.US);
-                    if (library.getName().toLowerCase(Locale.US).contains(q) || meta.contains(q)) {
+                    String name = library.getName();
+                    String pkg = libraryPackages.getOrDefault(name, "");
+                    String cat = getEffectiveCategory(name);
+                    String src = librarySources.getOrDefault(name, "");
+                    if (name.toLowerCase(Locale.US).contains(q)
+                            || pkg.toLowerCase(Locale.US).contains(q)
+                            || cat.toLowerCase(Locale.US).contains(q)
+                            || src.toLowerCase(Locale.US).contains(q)) {
                         filteredLocalLibraries.add(library);
                     }
                 }
