@@ -361,9 +361,7 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
     }
 
     private void checkForUnsavedProjectData() {
-        if (jC.c(sc_id).g() || jC.b(sc_id).g() || jC.d(sc_id).q() || jC.a(sc_id).d() || jC.a(sc_id).c()) {
-            askIfToRestoreOldUnsavedProjectData();
-        }
+        // Restore project data popup disabled for smooth Import ZIP & auto-run flow
     }
 
     /**
@@ -1353,8 +1351,12 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
 
                 var fileManager = jC.b(sc_id);
                 var dataManager = jC.a(sc_id);
-                onProgress("Checking & downloading dependencies...", 2);
-                BackgroundDependencyManager.autoResolveMissingDependenciesSync(appContext, sc_id);
+                onProgress("Verifying dependencies...", 2);
+                boolean depsVerified = BackgroundDependencyManager.resolveAndVerifyWithTerminalPopup(activity, sc_id);
+                if (!depsVerified || canceled) {
+                    canceled = true;
+                    return;
+                }
                 jC.c(sc_id).a();
                 var libraryManager = jC.c(sc_id);
                 q.a(libraryManager, fileManager, dataManager);
