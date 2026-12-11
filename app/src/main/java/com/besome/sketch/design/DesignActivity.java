@@ -62,6 +62,7 @@ import com.besome.sketch.help.StorageConstants;
 import com.besome.sketch.lib.base.BaseAppCompatActivity;
 import com.besome.sketch.lib.ui.CustomViewPager;
 import com.besome.sketch.tools.CompileLogActivity;
+import dev.aldi.sayuti.editor.manage.BackgroundDependencyManager;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.progressindicator.LinearProgressIndicator;
@@ -211,6 +212,8 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
         }
     });
     private BuildTask currentBuildTask;
+    private volatile boolean pendingAutoRun = false;
+    private volatile boolean isInForeground = true;
     private final BroadcastReceiver buildCancelReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
@@ -478,6 +481,7 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
 
         if (savedInstanceState == null) {
             sc_id = getIntent().getStringExtra("sc_id");
+            pendingAutoRun = getIntent().getBooleanExtra("auto_run", false);
         } else {
             sc_id = savedInstanceState.getString("sc_id");
         }
@@ -803,8 +807,22 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null && intent.getBooleanExtra("auto_run", false)) {
+            pendingAutoRun = true;
+            if (btnRun != null && q != null) {
+                pendingAutoRun = false;
+                btnRun.post(() -> btnRun.performClick());
+            }
+        }
+    }
+
+    @Override
     public void onResume() {
         super.onResume();
+        isInForeground = true;
         if (!isStoragePermissionGranted()) {
             finish();
             return;
@@ -818,6 +836,12 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
         if (fProgress != null) {
             fProgress.stop();
         }
+    }
+
+    @Override
+    protected void onPause() {
+        isInForeground = false;
+        super.onPause();
     }
 
     @Override
@@ -1234,6 +1258,8 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
         public static final String ACTION_CANCEL_BUILD = "com.besome.sketch.design.ACTION_CANCEL_BUILD";
         private static final String CHANNEL_ID = "build_notification_channel";
         private final ExecutorService executorService = Executors.newSingleThreadExecutor();
+        private final Context appContext;
+        private final String projectLabel;
         private final NotificationManager notificationManager;
         private final int notificationId = 1;
         private final MaterialButton btnRun;
@@ -1250,6 +1276,14 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
         public BuildTask(DesignActivity activity, RemoteDeviceTarget runTarget) {
             super(activity);
             this.runTarget = runTarget;
+            this.appContext = activity.getApplicationContext();
+            String label = "Project";
+            try {
+                HashMap<String, Object> info = lC.b(DesignActivity.sc_id);
+                String ws = MapUtils.c(info, "my_app_name");
+                if (ws != null && !ws.isEmpty()) label = ws;
+            } catch (Exception ignored) {}
+            this.projectLabel = label;
             notificationManager = (NotificationManager) activity.getSystemService(Context.NOTIFICATION_SERVICE);
             btnRun = activity.btnRun;
             btnOptions = activity.btnOptions;
@@ -1265,6 +1299,9 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
         }
 
         private void onPreExecute() {
+            int progressPct = step < 0 ? 0 : (step * 100) / totalSteps;
+            BackgroundBuildService.update(appContext, projectLabel, progress + " (" + step + " / " + totalSteps + ")", progressPct);
+
             DesignActivity activity = getActivity();
             if (activity == null) return;
 
@@ -1274,6 +1311,7 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
                 activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
                 maybeShowNotification();
+                BackgroundBuildService.start(appContext, projectLabel);
             });
         }
 
@@ -1318,6 +1356,9 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
 
                 var fileManager = jC.b(sc_id);
                 var dataManager = jC.a(sc_id);
+                onProgress("Checking & downloading dependencies...", 2);
+                BackgroundDependencyManager.autoResolveMissingDependenciesSync(appContext, sc_id);
+                jC.c(sc_id).a();
                 var libraryManager = jC.c(sc_id);
                 q.a(libraryManager, fileManager, dataManager);
                 builder.buildBuiltInLibraryInformation();
@@ -1396,9 +1437,12 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
                 }
 
                 activity.runOnUiThread(() -> AnalyticsHelper.logExportProject(activity, "debug_apk", activity.sc_id, true));
-                activity.runOnUiThread(() -> {
-                    if (!activity.isFinishing() && !activity.isDestroyed()) activity.installBuiltApk(runTarget);
-                });
+                if (activity.isInForeground && !activity.isFinishing() && !activity.isDestroyed()) {
+                    activity.runOnUiThread(() -> activity.installBuiltApk(runTarget));
+                    BackgroundBuildService.stop(appContext);
+                } else {
+                    BackgroundBuildService.notifyApkReady(appContext, projectLabel, activity.q.finalToInstallApkPath);
+                }
                 DB storagePrefs = new DB(activity.getApplicationContext(), StorageConstants.NAME);
                 if (storagePrefs.c(StorageConstants.AUTO_DELETE_ENABLED)
                         && storagePrefs.d(StorageConstants.AUTO_DELETE_AFTER_DAYS) == StorageConstants.BUILD_SUCCESS) {
@@ -1468,6 +1512,7 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
 
         private void onPostExecute() {
             FileUtil.buildInFlight = false;
+            BackgroundBuildService.stop(appContext);
             DesignActivity activity = getActivity();
             if (activity == null) return;
             fProgress.stop();
@@ -1486,6 +1531,7 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
 
         public void cancelBuild() {
             canceled = true;
+            BackgroundBuildService.stop(appContext);
             onProgress(Helper.getResString(R.string.design_progress_canceling_build), -1);
             if (isShowingNotification) {
                 notificationManager.cancel(notificationId);
@@ -1593,6 +1639,10 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
                     activity.h();
                     if (savedInstanceState == null) {
                         activity.checkForUnsavedProjectData();
+                    }
+                    if (activity.pendingAutoRun) {
+                        activity.pendingAutoRun = false;
+                        activity.btnRun.post(() -> activity.btnRun.performClick());
                     }
                 });
             }
