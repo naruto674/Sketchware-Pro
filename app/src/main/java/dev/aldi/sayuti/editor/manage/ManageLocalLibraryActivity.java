@@ -76,26 +76,6 @@ import pro.sketchware.utility.SketchwareUtil;
 
 public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
 
-    private final ActivityResultLauncher<String[]> inbuiltFileManagerLibPicker =
-            registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
-                if (uri != null) {
-                    String name = "library_" + System.currentTimeMillis() + ".aar";
-                    try (android.database.Cursor c = getContentResolver().query(uri, null, null, null, null)) {
-                        if (c != null && c.moveToFirst()) {
-                            int idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
-                            if (idx >= 0) name = c.getString(idx);
-                        }
-                    } catch (Exception ignored) {}
-                    SketchwareUtil.toast("Importing " + name + " in background...");
-                    BackgroundDependencyManager.installFromUriInBackground(
-                            this,
-                            notAssociatedWithProject ? null : scId,
-                            uri,
-                            name,
-                            this::runLoadLocalLibrariesTask
-                    );
-                }
-            });
     private static final String PREF_NAME = "local_lib_categories_v2";
     private static final String KEY_CUSTOM_CATS = "custom_categories";
     private static final String KEY_LIB_CAT_PREFIX = "lib_cat_";
@@ -133,6 +113,27 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
     private String scId;
     private String selectedCategory = CAT_ALL;
     private SharedPreferences prefs;
+
+    private final ActivityResultLauncher<String[]> inbuiltFileManagerLibPicker =
+            registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
+                if (uri != null) {
+                    String name = "library_" + System.currentTimeMillis() + ".aar";
+                    try (android.database.Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+                        if (c != null && c.moveToFirst()) {
+                            int idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                            if (idx >= 0) name = c.getString(idx);
+                        }
+                    } catch (Exception ignored) {}
+                    SketchwareUtil.toast("Importing " + name + " in background...");
+                    BackgroundDependencyManager.installFromUriInBackground(
+                            this,
+                            notAssociatedWithProject ? null : scId,
+                            uri,
+                            name,
+                            this::runLoadLocalLibrariesTask
+                    );
+                }
+            });
 
     private TextView summaryStatsView;
     private LinearLayout categoryChipRow;
