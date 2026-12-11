@@ -31,6 +31,8 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import androidx.activity.OnBackPressedCallback;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.widget.SwitchCompat;
@@ -73,6 +75,27 @@ import pro.sketchware.utility.FileUtil;
 import pro.sketchware.utility.SketchwareUtil;
 
 public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
+
+    private final ActivityResultLauncher<String[]> inbuiltFileManagerLibPicker =
+            registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
+                if (uri != null) {
+                    String name = "library_" + System.currentTimeMillis() + ".aar";
+                    try (android.database.Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+                        if (c != null && c.moveToFirst()) {
+                            int idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                            if (idx >= 0) name = c.getString(idx);
+                        }
+                    } catch (Exception ignored) {}
+                    SketchwareUtil.toast("Importing " + name + " in background...");
+                    BackgroundDependencyManager.installFromUriInBackground(
+                            this,
+                            notAssociatedWithProject ? null : scId,
+                            uri,
+                            name,
+                            this::runLoadLocalLibrariesTask
+                    );
+                }
+            });
     private static final String PREF_NAME = "local_lib_categories_v2";
     private static final String KEY_CUSTOM_CATS = "custom_categories";
     private static final String KEY_LIB_CAT_PREFIX = "lib_cat_";
@@ -262,6 +285,48 @@ public class ManageLocalLibraryActivity extends BaseAppCompatActivity {
             fragment.setArguments(bundle);
             fragment.setOnLibraryDownloadedTask(this::runLoadLocalLibrariesTask);
             fragment.show(getSupportFragmentManager(), "library_downloader_dialog");
+        });
+
+        binding.downloadLibraryButton.setOnLongClickListener(v -> {
+            final android.widget.EditText input = new android.widget.EditText(this);
+            input.setHint("com.github.styropyr0:Prismal:v1.0.9");
+            int pad = dp(18);
+            android.widget.FrameLayout container = new android.widget.FrameLayout(this);
+            container.setPadding(pad, dp(8), pad, 0);
+            container.addView(input);
+
+            new MaterialAlertDialogBuilder(this)
+                    .setTitle("Background Dependency Download")
+                    .setMessage("Uses Android inbuilt DownloadManager in background. Enter Maven/JitPack coordinate or auto-detect missing project dependencies:")
+                    .setView(container)
+                    .setPositiveButton("Download", (d, w) -> {
+                        String coord = input.getText().toString().trim();
+                        if (!coord.isEmpty()) {
+                            SketchwareUtil.toast("Downloading in background via DownloadManager...");
+                            BackgroundDependencyManager.downloadCoordinateInBackground(
+                                    this,
+                                    notAssociatedWithProject ? null : scId,
+                                    coord,
+                                    this::runLoadLocalLibrariesTask
+                            );
+                        }
+                    })
+                    .setNeutralButton("Auto-Detect App Deps", (d, w) -> {
+                        if (notAssociatedWithProject) {
+                            SketchwareUtil.toast("Open from a project to auto-detect dependencies.");
+                            return;
+                        }
+                        SketchwareUtil.toast("Scanning & downloading missing dependencies...");
+                        BackgroundDependencyManager.autoResolveMissingDependenciesAsync(
+                                this,
+                                scId,
+                                this::runLoadLocalLibrariesTask
+                        );
+                    })
+                    .setNegativeButton("File Manager (.aar/.jar)", (d, w) ->
+                            inbuiltFileManagerLibPicker.launch(new String[]{"*/*"}))
+                    .show();
+            return true;
         });
 
         binding.searchView.getEditText().addTextChangedListener(new TextWatcher() {
