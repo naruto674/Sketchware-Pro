@@ -1,18 +1,33 @@
 package dev.aldi.sayuti.editor.manage;
 
+import android.app.Activity;
 import android.app.DownloadManager;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.database.Cursor;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
 
+import androidx.appcompat.app.AlertDialog;
 import androidx.core.content.ContextCompat;
+
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -23,7 +38,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -44,9 +60,12 @@ import pro.sketchware.utility.FileUtil;
 import pro.sketchware.utility.SketchwareUtil;
 
 /**
- * Downloads missing Maven / JitPack dependencies in the background using Android's
- * inbuilt DownloadManager, unpacks AAR/JAR into .sketchware/libs/local_libs/,
- * and auto-attaches them to the active Sketchware Pro project.
+ * Verifies all required project dependencies:
+ * 1. Scans project sources/layouts/dependencies.txt.
+ * 2. Checks if already downloaded in .sketchware/libs/local_libs/ (never re-downloads existing libs).
+ * 3. Downloads missing libs via Android's inbuilt DownloadManager.
+ * 4. Turns ON (enables) every verified dependency in the project's local_library file.
+ * 5. Displays a live Terminal Popup with a top "Copy" button for errors/logs before compile starts.
  */
 public final class BackgroundDependencyManager {
 
@@ -73,11 +92,6 @@ public final class BackgroundDependencyManager {
         return new File(FileUtil.getExternalStorageDir(), ".sketchware/data/" + scId);
     }
 
-    /**
-     * Enqueues a dependency coordinate (e.g. com.github.styropyr0:Prismal:v1.0.9)
-     * in Android's inbuilt DownloadManager in the background, unpacks it into local_libs,
-     * and optionally attaches it to scId.
-     */
     public static void downloadCoordinateInBackground(
             Context context,
             String scId,
@@ -89,21 +103,18 @@ public final class BackgroundDependencyManager {
         final String coord = coordinate.trim();
 
         Executors.newSingleThreadExecutor().execute(() -> {
-            boolean ok = downloadAndInstallSync(appCtx, scId, coord);
+            StringBuilder log = new StringBuilder();
+            String folder = resolveSingleCoordinate(appCtx, scId, coord, log, null);
             if (onCompleteOnMain != null) {
                 new Handler(Looper.getMainLooper()).post(onCompleteOnMain);
             }
-            if (ok) {
-                new Handler(Looper.getMainLooper()).post(() ->
-                        SketchwareUtil.toast("Dependency ready: " + folderNameForCoordinate(coord)));
-            }
+            new Handler(Looper.getMainLooper()).post(() ->
+                    SketchwareUtil.toast(folder != null
+                            ? "Dependency ready & ON: " + folder
+                            : "Failed to download: " + coord));
         });
     }
 
-    /**
-     * Scans project sources & manifest for required dependencies and automatically
-     * downloads any missing ones via Android's inbuilt DownloadManager.
-     */
     public static void autoResolveMissingDependenciesAsync(Context context, String scId, Runnable onDone) {
         if (context == null || scId == null || scId.trim().isEmpty()) return;
         final Context appCtx = context.getApplicationContext();
@@ -117,20 +128,315 @@ public final class BackgroundDependencyManager {
 
     public static void autoResolveMissingDependenciesSync(Context context, String scId) {
         if (context == null || scId == null || scId.trim().isEmpty()) return;
-        Context appCtx = context.getApplicationContext();
+        Set<String> required = detectProjectDependencies(scId);
+        if (required.isEmpty()) return;
+        StringBuilder log = new StringBuilder();
+        for (String coord : required) {
+            resolveSingleCoordinate(context.getApplicationContext(), scId, coord, log, null);
+        }
+    }
 
-        Set<String> requiredCoords = detectProjectDependencies(scId);
-        if (requiredCoords.isEmpty()) return;
+    /**
+     * Runs full dependency check + download + ON verification with a live Terminal Popup
+     * that includes a top "Copy" button for copying any terminal errors.
+     * Returns true if compile should proceed, false if user aborted after an error.
+     */
+    public static boolean resolveAndVerifyWithTerminalPopup(Activity activity, String scId) {
+        if (scId == null || scId.trim().isEmpty()) return true;
+        Set<String> required = detectProjectDependencies(scId);
+        if (required.isEmpty()) {
+            return true;
+        }
 
-        for (String coord : requiredCoords) {
-            if (!isCoordinateInstalled(coord)) {
-                new Handler(Looper.getMainLooper()).post(() ->
-                        SketchwareUtil.toast("Auto-downloading missing dependency: " + coord));
-                downloadAndInstallSync(appCtx, scId, coord);
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            autoResolveMissingDependenciesSync(activity, scId);
+            return true;
+        }
+
+        final Context appCtx = activity.getApplicationContext();
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        final StringBuilder terminalBuffer = new StringBuilder();
+        final CountDownLatch dialogDoneLatch = new CountDownLatch(1);
+        final boolean[] shouldContinueCompile = {true};
+
+        final TextView[] tvTerminalRef = new TextView[1];
+        final ScrollView[] scrollRef = new ScrollView[1];
+        final TextView[] tvStatusRef = new TextView[1];
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+
+        Runnable showDialogTask = () -> {
+            if (activity.isFinishing() || activity.isDestroyed()) {
+                dialogDoneLatch.countDown();
+                return;
+            }
+
+            LinearLayout root = new LinearLayout(activity);
+            root.setOrientation(LinearLayout.VERTICAL);
+            int pad = dp(activity, 16);
+            root.setPadding(pad, pad, pad, dp(activity, 8));
+
+            // Top bar with title + Copy button
+            LinearLayout topBar = new LinearLayout(activity);
+            topBar.setOrientation(LinearLayout.HORIZONTAL);
+            topBar.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams topLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            topLp.bottomMargin = dp(activity, 10);
+            topBar.setLayoutParams(topLp);
+
+            TextView tvTitle = new TextView(activity);
+            tvTitle.setText("Dependency Terminal");
+            tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+            tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            tvTitle.setTextColor(Color.parseColor("#0F172A"));
+            LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            tvTitle.setLayoutParams(titleLp);
+
+            MaterialButton btnCopy = new MaterialButton(activity);
+            btnCopy.setText("Copy");
+            btnCopy.setAllCaps(false);
+            btnCopy.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            btnCopy.setCornerRadius(dp(activity, 12));
+            btnCopy.setOnClickListener(v -> {
+                ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("Dependency Terminal Log", terminalBuffer.toString()));
+                    SketchwareUtil.toast("Terminal error & logs copied!");
+                }
+            });
+
+            topBar.addView(tvTitle);
+            topBar.addView(btnCopy);
+            root.addView(topBar);
+
+            TextView tvStatus = new TextView(activity);
+            tvStatus.setText("Checking " + required.size() + " required dependency(s)...");
+            tvStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            tvStatus.setTextColor(Color.parseColor("#475569"));
+            LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            stLp.bottomMargin = dp(activity, 8);
+            tvStatus.setLayoutParams(stLp);
+            tvStatusRef[0] = tvStatus;
+            root.addView(tvStatus);
+
+            ScrollView scroll = new ScrollView(activity);
+            LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(activity, 240)
+            );
+            scroll.setLayoutParams(scrollLp);
+            GradientDrawable termBg = new GradientDrawable();
+            termBg.setColor(Color.parseColor("#0B1220"));
+            termBg.setCornerRadius(dp(activity, 12));
+            scroll.setBackground(termBg);
+            scroll.setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10));
+
+            TextView tvTerminal = new TextView(activity);
+            tvTerminal.setTypeface(Typeface.MONOSPACE);
+            tvTerminal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            tvTerminal.setTextColor(Color.parseColor("#E2E8F0"));
+            tvTerminal.setTextIsSelectable(true);
+            scroll.addView(tvTerminal);
+
+            tvTerminalRef[0] = tvTerminal;
+            scrollRef[0] = scroll;
+            root.addView(scroll);
+
+            AlertDialog dlg = new MaterialAlertDialogBuilder(activity)
+                    .setView(root)
+                    .setCancelable(false)
+                    .setPositiveButton("Continue Compile", (d, w) -> {
+                        shouldContinueCompile[0] = true;
+                        dialogDoneLatch.countDown();
+                    })
+                    .setNegativeButton("Stop Build", (d, w) -> {
+                        shouldContinueCompile[0] = false;
+                        dialogDoneLatch.countDown();
+                    })
+                    .create();
+            dialogRef[0] = dlg;
+            dlg.show();
+            if (dlg.getButton(AlertDialog.BUTTON_POSITIVE) != null) {
+                dlg.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+            }
+        };
+
+        mainHandler.post(showDialogTask);
+
+        final boolean[] hasAnyError = {false};
+        LogSink sink = line -> {
+            synchronized (terminalBuffer) {
+                terminalBuffer.append(line).append('\n');
+            }
+            mainHandler.post(() -> {
+                if (tvTerminalRef[0] != null) {
+                    tvTerminalRef[0].setText(terminalBuffer.toString());
+                }
+                if (scrollRef[0] != null) {
+                    scrollRef[0].post(() -> scrollRef[0].fullScroll(ScrollView.FOCUS_DOWN));
+                }
+            });
+        };
+
+        sink.append("[SCAN] Project ID: " + scId);
+        sink.append("[SCAN] Required dependencies (" + required.size() + "): " + required);
+
+        for (String coord : required) {
+            sink.append("\n[CHECK] " + coord);
+            String folder = resolveSingleCoordinate(appCtx, scId, coord, terminalBuffer, sink);
+            if (folder == null) {
+                hasAnyError[0] = true;
+                sink.append("[ERROR] Failed to download/verify: " + coord);
             } else {
-                attachLibraryToProject(scId, folderNameForCoordinate(coord));
+                boolean isOn = isLibraryEnabledInProject(scId, folder);
+                if (!isOn) {
+                    attachLibraryToProject(scId, folder);
+                    isOn = isLibraryEnabledInProject(scId, folder);
+                }
+                if (isOn) {
+                    sink.append("[VERIFY] OK -> Downloaded + ON in project (" + folder + ")");
+                } else {
+                    hasAnyError[0] = true;
+                    sink.append("[ERROR] Downloaded (" + folder + ") but failed to turn ON in local_library.");
+                }
             }
         }
+
+        mainHandler.post(() -> {
+            AlertDialog dlg = dialogRef[0];
+            if (dlg == null || !dlg.isShowing()) {
+                dialogDoneLatch.countDown();
+                return;
+            }
+            if (dlg.getButton(AlertDialog.BUTTON_POSITIVE) != null) {
+                dlg.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+            }
+            if (!hasAnyError[0]) {
+                if (tvStatusRef[0] != null) {
+                    tvStatusRef[0].setText("All dependencies verified & ON! Starting compile...");
+                    tvStatusRef[0].setTextColor(Color.parseColor("#16A34A"));
+                }
+                mainHandler.postDelayed(() -> {
+                    try {
+                        if (dlg.isShowing()) dlg.dismiss();
+                    } catch (Exception ignored) {}
+                    shouldContinueCompile[0] = true;
+                    dialogDoneLatch.countDown();
+                }, 650L);
+            } else {
+                if (tvStatusRef[0] != null) {
+                    tvStatusRef[0].setText("Dependency error detected! Tap Copy above to copy terminal log.");
+                    tvStatusRef[0].setTextColor(Color.parseColor("#DC2626"));
+                }
+            }
+        });
+
+        try {
+            dialogDoneLatch.await(300, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            shouldContinueCompile[0] = false;
+        }
+        return shouldContinueCompile[0];
+    }
+
+    private interface LogSink {
+        void append(String line);
+    }
+
+    private static String resolveSingleCoordinate(
+            Context context,
+            String scId,
+            String coordinate,
+            StringBuilder logOut,
+            LogSink sink
+    ) {
+        String existingFolder = findExistingLocalLibraryFolder(coordinate);
+        if (existingFolder != null) {
+            if (sink != null) sink.append("[SKIP] Already downloaded -> " + existingFolder + " (skipping download)");
+            if (scId != null && !scId.trim().isEmpty()) {
+                attachLibraryToProject(scId, existingFolder);
+                if (sink != null) sink.append("[ON] Enabled in project: " + existingFolder);
+            }
+            return existingFolder;
+        }
+
+        if (sink != null) sink.append("[DOWNLOAD] Not found locally. Starting inbuilt DownloadManager...");
+        boolean ok = downloadAndInstallSync(context, scId, coordinate, sink);
+        if (!ok) return null;
+        return folderNameForCoordinate(coordinate);
+    }
+
+    /**
+     * Checks ALL folders in .sketchware/libs/local_libs/ by folder name, config packageName,
+     * and AndroidManifest package so an already-downloaded dependency is NEVER downloaded twice.
+     */
+    public static String findExistingLocalLibraryFolder(String coordinate) {
+        File root = getLocalLibsRoot();
+        if (!root.exists() || !root.isDirectory()) return null;
+
+        String expectedFolder = folderNameForCoordinate(coordinate);
+        String[] parts = coordinate.trim().split(":");
+        String group = parts.length >= 1 ? parts[0].trim().toLowerCase(Locale.US) : "";
+        String artifact = parts.length >= 2 ? parts[1].trim().toLowerCase(Locale.US) : "";
+        String expectedPkg = findPackagePrefixForCoordinate(coordinate);
+
+        File[] dirs = root.listFiles();
+        if (dirs == null) return null;
+
+        for (File dir : dirs) {
+            if (!dir.isDirectory()) continue;
+            File jar = new File(dir, "classes.jar");
+            if (!jar.exists() || jar.length() <= 0) continue;
+
+            String name = dir.getName();
+            String lowerName = name.toLowerCase(Locale.US);
+            if (name.equalsIgnoreCase(expectedFolder)
+                    || (!artifact.isEmpty() && (lowerName.equals(artifact) || lowerName.startsWith(artifact + "_") || lowerName.startsWith(artifact + "-")))) {
+                return name;
+            }
+
+            String cfgPkg = readPackageFromLibDir(dir).toLowerCase(Locale.US);
+            if (!cfgPkg.isEmpty()) {
+                if ((!expectedPkg.isEmpty() && cfgPkg.equals(expectedPkg))
+                        || (!group.isEmpty() && !artifact.isEmpty() && cfgPkg.contains(artifact))) {
+                    return name;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String findPackagePrefixForCoordinate(String coordinate) {
+        for (Map.Entry<String, String> entry : KNOWN_PACKAGE_MAP.entrySet()) {
+            if (entry.getValue().equalsIgnoreCase(coordinate.trim())) {
+                String k = entry.getKey();
+                return k.endsWith(".") ? k.substring(0, k.length() - 1) : k;
+            }
+        }
+        return "";
+    }
+
+    private static String readPackageFromLibDir(File dir) {
+        File cfg = new File(dir, "config");
+        if (cfg.exists()) {
+            try {
+                JSONObject obj = new JSONObject(readTextSafe(cfg));
+                String p = obj.optString("packageName", "");
+                if (!p.isEmpty()) return p;
+            } catch (Exception ignored) {}
+        }
+        File manifest = new File(dir, "AndroidManifest.xml");
+        if (manifest.exists()) {
+            Matcher m = Pattern.compile("package\\s*=\\s*\"([^\"]+)\"").matcher(readTextSafe(manifest));
+            if (m.find()) return m.group(1);
+        }
+        return "";
     }
 
     public static Set<String> detectProjectDependencies(String scId) {
@@ -138,7 +444,7 @@ public final class BackgroundDependencyManager {
         File projectDir = getProjectDir(scId);
         if (!projectDir.exists()) return coords;
 
-        // 1. Check explicit dependencies.txt or build.gradle if present in project
+        // 1. Explicit dependencies.txt or build.gradle if present
         Pattern depPattern = Pattern.compile("([a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+:[a-zA-Z0-9_.+-]+)");
         for (String metaName : new String[]{"dependencies.txt", "build.gradle", "build.gradle.kts"}) {
             File metaFile = new File(projectDir, metaName);
@@ -146,12 +452,15 @@ public final class BackgroundDependencyManager {
                 String content = readTextSafe(metaFile);
                 Matcher m = depPattern.matcher(content);
                 while (m.find()) {
-                    coords.add(m.group(1));
+                    String found = m.group(1);
+                    if (!isBuiltInSketchwareGroup(found)) {
+                        coords.add(found);
+                    }
                 }
             }
         }
 
-        // 2. Scan Java/Kotlin & Layout XML files for known library packages
+        // 2. Scan Java/Kotlin & Layout XML files for external library packages
         List<File> sourceFiles = new ArrayList<>();
         collectFiles(new File(projectDir, "files/java"), sourceFiles);
         collectFiles(new File(projectDir, "files/resource/layout"), sourceFiles);
@@ -169,12 +478,15 @@ public final class BackgroundDependencyManager {
         return coords;
     }
 
+    private static boolean isBuiltInSketchwareGroup(String coord) {
+        String c = coord.toLowerCase(Locale.US);
+        return c.startsWith("androidx.")
+                || c.startsWith("com.google.android.material:")
+                || c.startsWith("org.jetbrains.kotlin:");
+    }
+
     public static boolean isCoordinateInstalled(String coordinate) {
-        String folderName = folderNameForCoordinate(coordinate);
-        File libDir = new File(getLocalLibsRoot(), folderName);
-        if (!libDir.exists()) return false;
-        File jar = new File(libDir, "classes.jar");
-        return jar.exists() && jar.length() > 0;
+        return findExistingLocalLibraryFolder(coordinate) != null;
     }
 
     public static String folderNameForCoordinate(String coordinate) {
@@ -185,9 +497,12 @@ public final class BackgroundDependencyManager {
         return coordinate.replaceAll("[^A-Za-z0-9._-]", "_");
     }
 
-    public static boolean downloadAndInstallSync(Context context, String scId, String coordinate) {
+    public static boolean downloadAndInstallSync(Context context, String scId, String coordinate, LogSink sink) {
         String[] parts = coordinate.trim().split(":");
-        if (parts.length < 3) return false;
+        if (parts.length < 3) {
+            if (sink != null) sink.append("[ERROR] Invalid coordinate format (expected group:artifact:version): " + coordinate);
+            return false;
+        }
         String group = parts[0].trim();
         String artifact = parts[1].trim();
         String version = parts[2].trim();
@@ -201,15 +516,17 @@ public final class BackgroundDependencyManager {
         String jarUrl = baseRepo + groupPath + "/" + artifact + "/" + version + "/" + artifact + "-" + version + ".jar";
 
         String folderName = folderNameForCoordinate(coordinate);
-        File downloaded = enqueueAndWaitWithDownloadManager(context, aarUrl, folderName + ".aar", artifact + " " + version);
+        if (sink != null) sink.append("[GET] " + aarUrl);
+        File downloaded = enqueueAndWaitWithDownloadManager(context, aarUrl, folderName + ".aar", artifact + " " + version, sink);
         boolean isAar = true;
         if (downloaded == null || !downloaded.exists() || downloaded.length() < 128) {
             if (downloaded != null) downloaded.delete();
-            downloaded = enqueueAndWaitWithDownloadManager(context, jarUrl, folderName + ".jar", artifact + " " + version);
+            if (sink != null) sink.append("[FALLBACK] Trying JAR: " + jarUrl);
+            downloaded = enqueueAndWaitWithDownloadManager(context, jarUrl, folderName + ".jar", artifact + " " + version, sink);
             isAar = false;
         }
         if (downloaded == null || !downloaded.exists() || downloaded.length() < 128) {
-            Log.e(TAG, "Failed to download dependency via DownloadManager: " + coordinate);
+            if (sink != null) sink.append("[ERROR] DownloadManager returned empty/failed file for " + coordinate);
             return false;
         }
 
@@ -225,19 +542,26 @@ public final class BackgroundDependencyManager {
             }
             downloaded.delete();
 
+            File jar = new File(targetDir, "classes.jar");
+            if (!jar.exists() || jar.length() <= 0) {
+                if (sink != null) sink.append("[ERROR] classes.jar missing after unpack in " + targetDir.getAbsolutePath());
+                return false;
+            }
+
             if (scId != null && !scId.trim().isEmpty()) {
                 attachLibraryToProject(scId, folderName);
+                if (sink != null) sink.append("[ON] Turned ON in project: " + folderName);
             }
             return true;
         } catch (Exception e) {
+            StringWriter sw = new StringWriter();
+            e.printStackTrace(new PrintWriter(sw));
+            if (sink != null) sink.append("[EXCEPTION] " + sw.toString());
             Log.e(TAG, "Failed to install downloaded dependency: " + coordinate, e);
             return false;
         }
     }
 
-    /**
-     * Installs a local .aar or .jar selected via Android's inbuilt File Manager (SAF Uri).
-     */
     public static void installFromUriInBackground(
             Context context,
             String scId,
@@ -292,7 +616,7 @@ public final class BackgroundDependencyManager {
             final boolean finalOk = ok;
             new Handler(Looper.getMainLooper()).post(() -> {
                 if (onCompleteOnMain != null) onCompleteOnMain.run();
-                SketchwareUtil.toast(finalOk ? "Dependency imported!" : "Failed to import dependency file.");
+                SketchwareUtil.toast(finalOk ? "Dependency imported & ON!" : "Failed to import dependency file.");
             });
         });
     }
@@ -301,10 +625,14 @@ public final class BackgroundDependencyManager {
             Context context,
             String url,
             String fileName,
-            String displayTitle
+            String displayTitle,
+            LogSink sink
     ) {
         DownloadManager dm = (DownloadManager) context.getSystemService(Context.DOWNLOAD_SERVICE);
-        if (dm == null) return null;
+        if (dm == null) {
+            if (sink != null) sink.append("[ERROR] Android DownloadManager service unavailable.");
+            return null;
+        }
 
         File extDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
         if (extDir == null) return null;
@@ -325,7 +653,7 @@ public final class BackgroundDependencyManager {
         try {
             downloadId = dm.enqueue(req);
         } catch (Exception e) {
-            Log.e(TAG, "DownloadManager enqueue failed for " + url, e);
+            if (sink != null) sink.append("[ERROR] DownloadManager enqueue failed: " + e.getMessage());
             return null;
         }
 
@@ -337,7 +665,7 @@ public final class BackgroundDependencyManager {
             public void onReceive(Context ctx, Intent intent) {
                 long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L);
                 if (id == downloadId) {
-                    success[0] = checkDownloadSuccess(dm, downloadId);
+                    success[0] = checkDownloadSuccess(dm, downloadId, sink);
                     latch.countDown();
                 }
             }
@@ -356,23 +684,27 @@ public final class BackgroundDependencyManager {
         } finally {
             try {
                 context.unregisterReceiver(receiver);
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) {}
         }
 
         return (success[0] && destFile.exists()) ? destFile : null;
     }
 
-    private static boolean checkDownloadSuccess(DownloadManager dm, long downloadId) {
+    private static boolean checkDownloadSuccess(DownloadManager dm, long downloadId, LogSink sink) {
         DownloadManager.Query q = new DownloadManager.Query().setFilterById(downloadId);
         try (Cursor c = dm.query(q)) {
             if (c != null && c.moveToFirst()) {
                 int statusIdx = c.getColumnIndex(DownloadManager.COLUMN_STATUS);
-                if (statusIdx >= 0) {
-                    return c.getInt(statusIdx) == DownloadManager.STATUS_SUCCESSFUL;
+                int reasonIdx = c.getColumnIndex(DownloadManager.COLUMN_REASON);
+                int status = statusIdx >= 0 ? c.getInt(statusIdx) : -1;
+                if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                    return true;
                 }
+                int reason = reasonIdx >= 0 ? c.getInt(reasonIdx) : -1;
+                if (sink != null) sink.append("[ERROR] DownloadManager failed (status=" + status + ", reason=" + reason + ")");
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            if (sink != null) sink.append("[ERROR] Query failed: " + e.getMessage());
         }
         return false;
     }
@@ -428,8 +760,25 @@ public final class BackgroundDependencyManager {
             JSONObject obj = new JSONObject();
             obj.put("packageName", packageName == null ? "" : packageName);
             FileUtil.writeFile(cfg.getAbsolutePath(), obj.toString());
-        } catch (Exception ignored) {
-        }
+        } catch (Exception ignored) {}
+    }
+
+    public static boolean isLibraryEnabledInProject(String scId, String libraryFolderName) {
+        if (scId == null || libraryFolderName == null) return false;
+        File localLibFile = new File(getProjectDir(scId), "local_library");
+        if (!localLibFile.exists()) return false;
+        try {
+            String raw = readTextSafe(localLibFile).trim();
+            if (raw.isEmpty()) return false;
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                if (obj != null && libraryFolderName.equals(obj.optString("name"))) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
     }
 
     public static void attachLibraryToProject(String scId, String libraryFolderName) {
@@ -459,6 +808,11 @@ public final class BackgroundDependencyManager {
         }
     }
 
+    private static int dp(Context ctx, int dp) {
+        return Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, dp, ctx.getResources().getDisplayMetrics()));
+    }
+
     private static void collectFiles(File dir, List<File> out) {
         if (dir == null || !dir.exists()) return;
         File[] list = dir.listFiles();
@@ -476,8 +830,7 @@ public final class BackgroundDependencyManager {
             while ((line = br.readLine()) != null) {
                 sb.append(line).append('\n');
             }
-        } catch (Exception ignored) {
-        }
+        } catch (Exception ignored) {}
         return sb.toString();
     }
 
