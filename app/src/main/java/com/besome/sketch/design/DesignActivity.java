@@ -807,7 +807,7 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
     }
 
     @Override
-    protected void onNewIntent(Intent intent) {
+    public void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
         if (intent != null && intent.getBooleanExtra("auto_run", false)) {
@@ -839,7 +839,7 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
     }
 
     @Override
-    protected void onPause() {
+    public void onPause() {
         isInForeground = false;
         super.onPause();
     }
@@ -1299,9 +1299,6 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
         }
 
         private void onPreExecute() {
-            int progressPct = step < 0 ? 0 : (step * 100) / totalSteps;
-            BackgroundBuildService.update(appContext, projectLabel, progress + " (" + step + " / " + totalSteps + ")", progressPct);
-
             DesignActivity activity = getActivity();
             if (activity == null) return;
 
@@ -1492,6 +1489,8 @@ public class DesignActivity extends BaseAppCompatActivity implements View.OnClic
         @Override
         public void onProgress(String progress, int step) {
             int totalSteps = 20;
+            int progressPct = step < 0 ? 0 : (step * 100) / totalSteps;
+            BackgroundBuildService.update(appContext, projectLabel, progress + " (" + step + " / " + totalSteps + ")", progressPct);
 
             DesignActivity activity = getActivity();
             if (activity == null) return;
