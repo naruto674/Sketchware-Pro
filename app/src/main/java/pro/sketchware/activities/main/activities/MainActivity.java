@@ -469,7 +469,7 @@ public class MainActivity extends BasePermissionAppCompatActivity {
                             ? "Updated " + detectedPkg + " (ID " + targetScId + ")"
                             : "Created " + appName + " (" + detectedPkg + ") • ID " + targetScId;
                     SketchwareUtil.toast(msg);
-                    openProjectInDesignActivity(targetScId);
+                    openProjectInDesignActivity(targetScId, true);
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> SketchwareUtil.toastError("ZIP import failed: " + e.getMessage(), Toast.LENGTH_LONG));
@@ -509,6 +509,8 @@ public class MainActivity extends BasePermissionAppCompatActivity {
                 File targetFile = null;
                 if (baseName.equalsIgnoreCase("custom_AndroidManifest.xml") || baseName.equalsIgnoreCase("AndroidManifest.xml")) {
                     targetFile = new File(projectBase, "custom_AndroidManifest.xml");
+                } else if (baseName.equalsIgnoreCase("dependencies.txt") || baseName.equalsIgnoreCase("build.gradle") || baseName.equalsIgnoreCase("build.gradle.kts")) {
+                    targetFile = new File(projectBase, baseName);
                 } else if (lower.endsWith(".kt") || lower.endsWith(".java")) {
                     targetFile = new File(javaDir, baseName);
                 } else if (lower.contains("/drawable-nodpi/") || lower.startsWith("drawable-nodpi/")
@@ -551,9 +553,14 @@ public class MainActivity extends BasePermissionAppCompatActivity {
     }
 
     private void openProjectInDesignActivity(String scId) {
+        openProjectInDesignActivity(scId, false);
+    }
+
+    private void openProjectInDesignActivity(String scId, boolean autoRun) {
         Intent intent = new Intent(MainActivity.this, DesignActivity.class);
         ProjectTracker.setScId(scId);
         intent.putExtra("sc_id", scId);
+        intent.putExtra("auto_run", autoRun);
         intent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         startActivity(intent);
     }
